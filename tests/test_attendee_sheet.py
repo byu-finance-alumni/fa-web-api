@@ -616,3 +616,276 @@ def test_commit_404s_for_an_unknown_event(make_client):
 def test_alumni_model_has_is_alumni():
     # Guard the field the friend/alum split relies on.
     assert hasattr(Alumni, "is_alumni")
+
+
+# --- rate limit ----------------------------------------------------------------
+
+
+def test_preview_is_limited_to_10_calls_per_10_minutes(make_client):
+    client = make_client(_PreviewSession())
+    upload = {"file": ("a.csv", _csv(HEADER, "Jane,Doe,,,,,,2019,,,,"), "text/csv")}
+    for _ in range(10):
+        assert client.post("/events/7/attendees/sheet/preview", files=upload).status_code == 200
+    blocked = client.post("/events/7/attendees/sheet/preview", files=upload)
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"] == "600"
+    # Its own bucket: the reviewer can still save what they previewed.
+    assert (
+        client.post("/events/7/attendees/sheet/commit", json={"rows": []}).status_code
+        == 200
+    )
+
+
+def test_commit_is_limited_to_10_calls_per_10_minutes(make_client):
+    client = make_client(_CommitSession())
+    for _ in range(10):
+        response = client.post("/events/7/attendees/sheet/commit", json={"rows": []})
+        assert response.status_code == 200
+    assert (
+        client.post("/events/7/attendees/sheet/commit", json={"rows": []}).status_code
+        == 429
+    )
+
+
+def test_a_refused_caller_does_not_spend_the_budget(make_client):
+    client = make_client(_CommitSession(), role="view_only")
+    for _ in range(12):
+        assert (
+            client.post("/events/7/attendees/sheet/commit", json={"rows": []}).status_code
+            == 403
+        )
+
+
+# --- commit against a real (SQLite) transaction ---------------------------------
+#
+# The fakes above can't prove nothing persists: they have no transaction. These
+# run the commit route over a real in-memory SQLite session with real
+# SAVEPOINTs, and a stand-in ``create_alumni`` that does what the real one does
+# to the session -- add + flush the record, write its audit row, then call
+# ``session.commit()`` and ``session.refresh()`` -- before failing. What survives
+# is read back only after the request's outer transaction is rolled back, so
+# only a REAL commit can keep a row.
+
+
+class _SyncNested:
+    def __init__(self, sync):
+        self._sync = sync
+        self._tx = None
+
+    async def __aenter__(self):
+        self._tx = self._sync.begin_nested()
+        return self
+
+    async def __aexit__(self, exc_type, *_):
+        if self._tx.is_active:
+            if exc_type is None:
+                self._tx.commit()
+            else:
+                self._tx.rollback()
+        return False
+
+    async def rollback(self):
+        self._tx.rollback()
+
+
+class _RealSession:
+    """Just enough of AsyncSession over a sync SQLite Session."""
+
+    def __init__(self, sync):
+        self._s = sync
+        self.real_commits = 0
+
+    async def get(self, model, pk):
+        return self._s.get(model, pk)
+
+    async def execute(self, stmt):
+        return self._s.execute(stmt)
+
+    def add(self, obj):
+        self._s.add(obj)
+
+    def begin_nested(self):
+        return _SyncNested(self._s)
+
+    async def flush(self):
+        self._s.flush()
+
+    async def refresh(self, obj):
+        self._s.refresh(obj)
+
+    async def commit(self):
+        self.real_commits += 1
+        self._s.commit()
+
+    async def rollback(self):
+        self._s.rollback()
+
+
+@pytest.fixture
+def real_db():
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+
+    from app.models.event import Event
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    # pysqlite's own transaction handling breaks SAVEPOINT; take it over
+    # (the SQLAlchemy-documented recipe).
+    @event.listens_for(engine, "connect")
+    def _connect(dbapi_conn, _record):
+        dbapi_conn.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    for table in (Alumni.__table__, Event.__table__, EventAttendance.__table__, AuditLog.__table__):
+        table.create(engine)
+    with Session(engine) as s:
+        # The BIGINT identity keys don't autoincrement on SQLite: hand them out.
+        @event.listens_for(s, "before_flush")
+        def _ids(session, _ctx, _instances):
+            for obj in session.new:
+                for col in obj.__table__.primary_key.columns:
+                    if col.autoincrement is not False and getattr(obj, col.key, None) is None:
+                        setattr(obj, col.key, next(_real_ids))
+
+        s.add(Event(event_id=7, event_name="Conf"))
+        s.commit()
+        yield s
+    engine.dispose()
+
+
+def _persisted(sync):
+    """Discard anything the request did not REALLY commit, then count."""
+    from sqlalchemy import func, select
+
+    sync.rollback()
+    sync.expunge_all()
+    alumni = sync.execute(select(func.count()).select_from(Alumni)).scalar_one()
+    attendance = sync.execute(select(func.count()).select_from(EventAttendance)).scalar_one()
+    audit = sync.execute(
+        select(func.count()).select_from(AuditLog).where(AuditLog.action_type != "seed")
+    ).scalar_one()
+    return alumni, attendance, audit
+
+
+_real_ids = iter(range(5000, 6000))
+
+
+@pytest.fixture
+def create_like_the_real_one(monkeypatch):
+    from app.core.errors import ConflictError
+
+    async def _create(session, model, actor_user_id=None):
+        # alumni_id is a BIGINT identity in Postgres; SQLite won't autoincrement it.
+        record = Alumni(
+            alumni_id=next(_real_ids),
+            first_name=model.first_name,
+            last_name=model.last_name,
+            is_alumni=model.is_alumni,
+        )
+        session.add(record)
+        await session.flush()
+        session.add(
+            AuditLog(
+                user_id=actor_user_id,
+                action_type="create",
+                entity_type="alumni",
+                entity_id=record.alumni_id,
+            )
+        )
+        # The real create_alumni ends with these two; the route swaps them.
+        await session.commit()
+        await session.refresh(record)
+        if model.last_name == "Bad":
+            raise ConflictError("An alumni record with this Net ID already exists.")
+        return record
+
+    monkeypatch.setattr(alumni_service, "create_alumni", _create)
+
+
+def test_a_rejected_row_writes_nothing(make_client, real_db, create_like_the_real_one):
+    session = _RealSession(real_db)
+    client = make_client(session)
+    response = client.post(
+        "/events/7/attendees/sheet/commit",
+        json={"rows": [{"row": 2, "action": "new_alumni", "first_name": "A", "last_name": "Bad"}]},
+    )
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["status"] == "rejected"
+    assert "already exists" in item["message"]  # failed AFTER its commit() call
+    # The create's own commit() was swapped out, so nothing reached the database:
+    # no alumni, no attendance, no audit row for a record that does not exist.
+    assert session.real_commits == 0
+    assert _persisted(real_db) == (0, 0, 0)
+
+
+def test_a_rejected_row_leaves_no_trace_beside_the_saved_ones(
+    make_client, real_db, create_like_the_real_one
+):
+    session = _RealSession(real_db)
+    client = make_client(session)
+    response = client.post(
+        "/events/7/attendees/sheet/commit",
+        json={
+            "rows": [
+                {"row": 2, "action": "new_alumni", "first_name": "A", "last_name": "Bad"},
+                {"row": 3, "action": "new_friend", "first_name": "B", "last_name": "Ok"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert [i["status"] for i in response.json()["items"]] == ["rejected", "created_friend"]
+    assert session.real_commits == 1  # the route's one commit, at the end
+    from sqlalchemy import select
+
+    # Only the good row survives: one record, one attendance, its create +
+    # add_attendee audit rows. The rejected row's flushed record is gone.
+    assert _persisted(real_db) == (1, 1, 2)
+    assert real_db.execute(select(Alumni.last_name)).scalars().all() == ["Ok"]
+
+
+def test_a_crash_mid_commit_persists_nothing(make_client, real_db, monkeypatch):
+    """An error the per-row handler does not catch (here: the final commit
+    itself failing) must not leave earlier rows half-saved."""
+    from sqlalchemy.exc import OperationalError
+
+    async def _create(session, model, actor_user_id=None):
+        record = Alumni(
+            alumni_id=next(_real_ids),
+            first_name=model.first_name,
+            last_name=model.last_name,
+            is_alumni=False,
+        )
+        session.add(record)
+        await session.flush()
+        await session.commit()
+        return record
+
+    monkeypatch.setattr(alumni_service, "create_alumni", _create)
+    session = _RealSession(real_db)
+
+    async def _boom():
+        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+
+    session.commit = _boom  # type: ignore[method-assign]
+    make_client(session)
+    with TestClient(app, raise_server_exceptions=False) as c:
+        response = c.post(
+            "/events/7/attendees/sheet/commit",
+            json={
+                "rows": [
+                    {"row": 2, "action": "new_friend", "first_name": "B", "last_name": "Ok"}
+                ]
+            },
+        )
+    assert response.status_code == 500
+    assert _persisted(real_db) == (0, 0, 0)

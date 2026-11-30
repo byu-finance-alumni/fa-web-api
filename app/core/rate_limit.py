@@ -53,6 +53,7 @@ from app.api.dependencies.auth import (
     require_alumni_photos,
     require_donations_view,
     require_engineer,
+    require_events_manage,
     require_interactions_create,
     require_notes_write,
     require_reports_advanced,
@@ -427,6 +428,32 @@ SURVEY_ONE_OFF_SEND_LIMITER = rate_limiter(
     actor_guard=require_alumni_edit,
 )
 SurveyOneOffSendRateLimit = Annotated[UserContext, Depends(SURVEY_ONE_OFF_SEND_LIMITER)]
+
+# Attendee-spreadsheet import (api#693): /preview parses up to 2,000 rows and
+# answers with every candidate record it matched; /commit can create up to
+# ``MAX_NEW_RECORDS_PER_COMMIT`` people per call. 10 calls per user per 10
+# minutes on EACH leg is far above anyone re-uploading a sign-up sheet a few
+# times, and stops a runaway loop or a borrowed session from walking the
+# directory through the matcher. Separate buckets so a few re-previews never
+# lock the reviewer out of the commit. Gated on the routes' own capability.
+ATTENDEE_SHEET_PREVIEW_LIMITER = rate_limiter(
+    "events:attendee_sheet_preview",
+    limit=10,
+    window_seconds=600,
+    actor_guard=require_events_manage,
+)
+ATTENDEE_SHEET_COMMIT_LIMITER = rate_limiter(
+    "events:attendee_sheet_commit",
+    limit=10,
+    window_seconds=600,
+    actor_guard=require_events_manage,
+)
+AttendeeSheetPreviewRateLimit = Annotated[
+    UserContext, Depends(ATTENDEE_SHEET_PREVIEW_LIMITER)
+]
+AttendeeSheetCommitRateLimit = Annotated[
+    UserContext, Depends(ATTENDEE_SHEET_COMMIT_LIMITER)
+]
 
 # --- Note writes ------------------------------------------------------------------
 #

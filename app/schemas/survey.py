@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import unicodedata
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.alumni import _INVISIBLE_CHARS, DuplicateWarning
 
@@ -184,6 +184,25 @@ class SurveyResponseItem(BaseModel):
     # submitted before the box existed. Applying the response saves it as a Note
     # on the profile; rejecting it does not.
     comments: str | None = None
+
+
+class SurveyApplyRequest(BaseModel):
+    """Body of ``POST /survey/responses/{id}/apply`` (#657).
+
+    ``expected_submitted_at`` is the ``submitted_at`` the review queue showed the
+    reviewer, sent back unchanged. A repeat submission merges into the pending
+    row and moves its ``submitted_at`` (#655); if it no longer matches, the apply
+    is refused with 409 and nothing is written, so a reviewer never approves
+    answers they did not see. Timezone-aware only (the queue always sends one).
+
+    OPTIONAL FOR ONE RELEASE: the backend ships before the frontend, and the old
+    frontend sends no body at all. Omitted (or no body) skips the check. Make it
+    required once the frontend that sends it is in prod.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_submitted_at: AwareDatetime | None = None
 
 
 class SurveyApplyResult(BaseModel):

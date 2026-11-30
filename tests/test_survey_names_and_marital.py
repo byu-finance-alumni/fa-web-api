@@ -524,7 +524,7 @@ def test_apply_route_returns_the_duplicate_warnings(client, monkeypatch):
         roles=["super_admin"],
     )
 
-    async def fake_apply(_session, _rid, _actor):
+    async def fake_apply(_session, _rid, _actor, **_kw):
         return sr.ApplyOutcome(
             duplicate_warnings=[
                 {
@@ -562,7 +562,7 @@ def test_apply_route_reports_an_empty_list_when_nothing_collided(client, monkeyp
         roles=["super_admin"],
     )
 
-    async def fake_apply(_session, _rid, _actor):
+    async def fake_apply(_session, _rid, _actor, **_kw):
         return sr.ApplyOutcome(duplicate_warnings=[], photo_dropped=False)
 
     monkeypatch.setattr(sr, "apply_response", fake_apply)

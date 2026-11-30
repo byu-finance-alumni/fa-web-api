@@ -40,7 +40,12 @@ from app.core.database import get_session
 from app.core.dropdowns import SUPPRESSED_CONTACT_STATUS_LABELS
 from app.core.errors import ConflictError, InvalidRequestError, NotFoundError
 from app.core.friend_id import friend_id_for
-from app.core.rate_limit import BrowseReadRateLimit, ExportReadRateLimit
+from app.core.rate_limit import (
+    AttendeeSheetCommitRateLimit,
+    AttendeeSheetPreviewRateLimit,
+    BrowseReadRateLimit,
+    ExportReadRateLimit,
+)
 from app.models.alumni import Alumni
 from app.models.audit import AuditLog
 from app.models.contact import AlumniContactInfo
@@ -1348,14 +1353,15 @@ def _empty_sheet_preview(header_errors: list[str], ignored: list[str]) -> dict:
 @router.post("/{event_id}/attendees/sheet/preview", response_model=SheetPreview)
 async def preview_attendee_sheet(
     event_id: IdPath,
-    user: RequireEventsManage,
+    user: AttendeeSheetPreviewRateLimit,
     session: SessionDep,
     file: Annotated[UploadFile, File()],
 ) -> dict | JSONResponse:
     """Confirm-screen report for an attendee spreadsheet (NO alumni or
     attendance writes). Same 4 MB / 2,000-row limits as the conference matcher.
     Audited as a disclosure: row counts plus the ids of every record surfaced
-    as a candidate, never the file's contents. 404 if the event is unknown."""
+    as a candidate, never the file's contents. 404 if the event is unknown.
+    10 calls per user per 10 minutes (``ATTENDEE_SHEET_PREVIEW_LIMITER``)."""
     event = await session.get(Event, event_id)
     if event is None:
         raise NotFoundError(f"Event {event_id} not found.")
@@ -1419,8 +1425,9 @@ def _sheet_create_model(row, is_alumni: bool) -> tuple[AlumniCreateFull, str | N
 async def commit_attendee_sheet(
     event_id: IdPath,
     payload: SheetCommitRequest,
-    user: RequireEventsManage,
+    # alumni.create first, so a caller refused there never spends the budget.
     _creator: RequireAlumniCreate,
+    user: AttendeeSheetCommitRateLimit,
     session: SessionDep,
 ) -> SheetCommitResult:
     """Save the confirmed spreadsheet rows (api#693).
@@ -1438,7 +1445,8 @@ async def commit_attendee_sheet(
     Idempotent per (event, record): someone already on the roster is reported
     ``already_attending``. One transaction, with a savepoint per new record so
     a refused row never takes the rest down. At most
-    ``MAX_NEW_RECORDS_PER_COMMIT`` new records per call. 404 if the event is
+    ``MAX_NEW_RECORDS_PER_COMMIT`` new records per call, and 10 calls per user
+    per 10 minutes (``ATTENDEE_SHEET_COMMIT_LIMITER``). 404 if the event is
     unknown."""
     event = await session.get(Event, event_id)
     if event is None:

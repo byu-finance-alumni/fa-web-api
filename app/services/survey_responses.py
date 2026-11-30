@@ -70,7 +70,12 @@ from app.core.dropdowns import (
     SURVEY_EMPLOYMENT_STATUSES,
     holds_designation,
 )
-from app.core.errors import InvalidRequestError, NotFoundError, ServiceError
+from app.core.errors import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    ServiceError,
+)
 from app.core.security_log import log_safe
 from app.models.alumni import Alumni
 from app.models.audit import AuditLog
@@ -2004,10 +2009,35 @@ class ApplyOutcome:
     photo_dropped: bool
 
 
+# Shown when the reviewer's copy of a submission is older than the row (#657).
+STALE_REVIEW_MESSAGE = (
+    "This submission was updated after you opened it. "
+    "Reload to see the latest answers."
+)
+
+
 async def apply_response(
-    session: AsyncSession, response_id: int, actor_user_id: int | None
+    session: AsyncSession,
+    response_id: int,
+    actor_user_id: int | None,
+    expected_submitted_at: datetime.datetime | None = None,
 ) -> ApplyOutcome:
     """Write the staged changes to the alum's record and mark applied.
+
+    STALE REVIEW (#657). A second submission from the same alum is merged into
+    the pending row (#655), which moves its ``submitted_at`` to now. So a
+    reviewer who opened the queue BEFORE that merge would otherwise approve
+    answers they never saw. ``expected_submitted_at`` is the ``submitted_at``
+    the review queue showed them; when it is given and is not the row's current
+    value, nothing is written and a ``ConflictError`` (409) asks them to reload.
+    The check runs right after ``_get_pending`` takes the row lock, in the same
+    transaction as the writes, so a merge cannot slip in between the check and
+    the apply (the merge path locks the same row with ``FOR UPDATE``).
+
+    ``None`` skips the check. TEMPORARY: it is optional for one release only so
+    the old frontend (which sends no body) keeps working while the backend
+    deploys ahead of it. Make it required once the frontend that sends it is in
+    prod.
 
     Returns an `ApplyOutcome`: the soft duplicate warnings a NAME change raised
     (#646/#627), and whether a staged photo had to be dropped. Neither blocks: the
@@ -2051,6 +2081,9 @@ async def apply_response(
     be preserved.
     """
     resp = await _get_pending(session, response_id)
+    # Before ANY write (the photo promotion below included), under the lock.
+    if expected_submitted_at is not None and expected_submitted_at != resp.submitted_at:
+        raise ConflictError(STALE_REVIEW_MESSAGE)
     alum = (
         await session.execute(select(Alumni).where(Alumni.alumni_id == resp.alumni_id))
     ).scalar_one_or_none()

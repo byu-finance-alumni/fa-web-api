@@ -65,6 +65,7 @@ from app.schemas.survey import (
     SURVEY_SUBMIT_MAX_TOTAL_BYTES,
     GraduationYearCount,
     SurveyAlumniState,
+    SurveyApplyRequest,
     SurveyApplyResult,
     SurveyBouncedPage,
     SurveyHeldOutPage,
@@ -506,7 +507,12 @@ async def survey_pending_responses_without_year(
 
 @router.post("/responses/{response_id}/apply", response_model=SurveyApplyResult)
 async def survey_apply_response(
-    response_id: int, user: RequireSurveysManage, session: SessionDep
+    response_id: int,
+    user: RequireSurveysManage,
+    session: SessionDep,
+    # Optional (and the body itself optional) for one release so the old
+    # frontend, which posts no body, keeps working during the deploy (#657).
+    body: Annotated[SurveyApplyRequest | None, Body()] = None,
 ) -> SurveyApplyResult:
     """Apply a staged response to the alum's record.
 
@@ -522,8 +528,17 @@ async def survey_apply_response(
     the profile still has the old one.
 
     Was a bodyless 204 before #646.
+
+    409 when `expected_submitted_at` is sent and the submission has changed since
+    the reviewer loaded it (a repeat submission merged in, #655/#657). Nothing is
+    applied; the reviewer reloads and looks again.
     """
-    outcome = await survey_responses.apply_response(session, response_id, user.user_id)
+    outcome = await survey_responses.apply_response(
+        session,
+        response_id,
+        user.user_id,
+        expected_submitted_at=body.expected_submitted_at if body else None,
+    )
     return SurveyApplyResult(
         duplicate_warnings=outcome.duplicate_warnings,
         photo_dropped=outcome.photo_dropped,

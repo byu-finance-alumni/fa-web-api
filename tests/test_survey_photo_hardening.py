@@ -481,7 +481,7 @@ def test_the_apply_route_surfaces_a_dropped_photo(client, monkeypatch):
         roles=["super_admin"],
     )
 
-    async def fake_apply(_session, _rid, _actor):
+    async def fake_apply(_session, _rid, _actor, **_kw):
         return sr.ApplyOutcome(duplicate_warnings=[], photo_dropped=True)
 
     monkeypatch.setattr(sr, "apply_response", fake_apply)

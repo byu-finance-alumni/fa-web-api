@@ -614,7 +614,8 @@ async def backfill_frozen_progress(session: AsyncSession) -> int:
 
 async def list_round_progress(session: AsyncSession) -> list[SurveyCampaignRoundProgress]:
     """Previous campaigns "pushed down" under the Progress table: every frozen
-    campaign, grouped by the day its cycle ended (one "Start new cycle" press =
+    campaign NOT in an engineer group (grouped ones show in their group's box),
+    grouped by the day its cycle ended (one "Start new cycle" press =
     one round), newest round first, each as a copy of the Progress table —
     newest cohort first, plus the "All years" total.
 
@@ -625,7 +626,18 @@ async def list_round_progress(session: AsyncSession) -> list[SurveyCampaignRound
         (
             await session.execute(
                 select(SurveyCampaign)
-                .where(SurveyCampaign.frozen_at.is_not(None))
+                .where(
+                    SurveyCampaign.frozen_at.is_not(None),
+                    # A campaign the engineer put in a named group shows in that
+                    # group's box instead, never twice (Jake, 2026-12-02). A
+                    # round whose campaigns are all grouped disappears.
+                    ~select(SurveyCampaignGroupMember.survey_campaign_id)
+                    .where(
+                        SurveyCampaignGroupMember.survey_campaign_id
+                        == SurveyCampaign.survey_campaign_id
+                    )
+                    .exists(),
+                )
                 .order_by(
                     SurveyCampaign.graduation_year.desc(),
                     SurveyCampaign.cycle_seq.desc(),

@@ -792,6 +792,49 @@ def test_rounds_group_by_end_day_newest_first_with_totals(world):
     assert newest.totals.non_responders == sum(r.non_responders for r in newest.rows)
 
 
+def test_a_grouped_campaign_leaves_the_rounds_and_shows_only_in_its_group(world):
+    # Jake, 2026-12-02: the same campaigns showed in "Previous campaign" AND in
+    # his "Fall 2026" group. Grouped ones show only in the group box.
+    _seed_full_campaign(world)
+    world.schedule(2024)
+    world.sent(10, year=2024)
+    world.new_cycle(year=2023)
+    world.new_cycle(year=2024)
+    [rnd] = _rounds(world)
+    assert sorted(r.graduation_year for r in rnd.rows) == [2023, 2024]
+
+    frozen23 = world.s.scalars(
+        select(SurveyCampaign).where(
+            SurveyCampaign.graduation_year == 2023, SurveyCampaign.frozen_at.is_not(None)
+        )
+    ).one()
+    g = world.run(history.create_group(world.session, "Fall 2026", actor_user_id=None))
+    world.run(
+        history.add_to_group(
+            world.session, g.survey_campaign_group_id, frozen23.survey_campaign_id,
+            actor_user_id=None,
+        )
+    )
+    [rnd] = _rounds(world)
+    assert [r.graduation_year for r in rnd.rows] == [2024]
+    assert rnd.totals.recipients == rnd.rows[0].recipients  # totals follow the rows
+
+    frozen24 = world.s.scalars(
+        select(SurveyCampaign).where(
+            SurveyCampaign.graduation_year == 2024, SurveyCampaign.frozen_at.is_not(None)
+        )
+    ).one()
+    world.run(
+        history.add_to_group(
+            world.session, g.survey_campaign_group_id, frozen24.survey_campaign_id,
+            actor_user_id=None,
+        )
+    )
+    assert _rounds(world) == []  # every campaign grouped: no automatic box
+    [grp] = world.run(history.list_group_progress(world.session))
+    assert sorted(r.graduation_year for r in grp.rows) == [2023, 2024]
+
+
 def test_no_per_person_data_leaves_the_rounds():
     from app.schemas import survey_campaign as sc
 

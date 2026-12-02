@@ -14,7 +14,9 @@ A row has two states, told apart by ``frozen_at``:
   the Progress table uses, so the two can never disagree. The row exists so the
   campaign has a stable id (to group it) and an editable label from day one.
 * FROZEN — the cycle has ended (a new cycle started, or the campaign was
-  deleted). ``sent`` / ``filled_out`` / ``bounced`` were written in the SAME
+  deleted). ``sent`` / ``filled_out`` / ``bounced`` — and, since
+  2026-12-02_survey_campaign_progress_columns.sql, the rest of the Progress
+  row — were written in the SAME
   transaction that advanced the cycle, so the advance cannot commit without
   them. From then on the row is read as stored and never recomputed.
 
@@ -38,6 +40,7 @@ from sqlalchemy import (
     BigInteger,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -79,6 +82,17 @@ class SurveyCampaign(TimestampMixin, Base):
     opened: Mapped[int | None] = mapped_column(Integer)
     filled_out: Mapped[int | None] = mapped_column(Integer)
     bounced: Mapped[int | None] = mapped_column(Integer)
+    # The rest of the Progress row, frozen with it (columns "Looks good", "No
+    # reply yet", "To review", "Applied", "Rejected", "Needs follow-up",
+    # "Median time to complete"). NULL while live, and NULL on campaigns frozen
+    # before 2026-12-02_survey_campaign_progress_columns.sql — shown as a dash.
+    confirmed: Mapped[int | None] = mapped_column(Integer)
+    no_reply_yet: Mapped[int | None] = mapped_column(Integer)
+    awaiting_review: Mapped[int | None] = mapped_column(Integer)
+    applied: Mapped[int | None] = mapped_column(Integer)
+    rejected: Mapped[int | None] = mapped_column(Integer)
+    needs_follow_up: Mapped[int | None] = mapped_column(Integer)
+    median_fill_seconds: Mapped[float | None] = mapped_column(Float)
 
 
 class SurveyCampaignGroup(TimestampMixin, Base):

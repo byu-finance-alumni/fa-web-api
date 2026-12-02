@@ -11,7 +11,10 @@ from __future__ import annotations
 import contextlib
 import datetime
 import logging
+import re
+from collections.abc import Iterable
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +61,7 @@ from app.schemas.profile import (
     EmploymentHistoryCreate,
     EmploymentHistoryRead,
     EmploymentHistoryUpdate,
+    EngagementHistoryItem,
     EngagementNoteRead,
     EventAttendanceCreate,
     EventAttendedRead,
@@ -100,6 +104,134 @@ STAFF_NAME_FALLBACK = "Staff member"
 
 def _staff_name(user: User) -> str:
     return _full_name(user.first_name, user.last_name) or STAFF_NAME_FALLBACK
+
+
+# The program runs on Mountain time; an interaction logged at 8pm MT is that
+# day, not the next UTC day, on the Engagement history hover.
+_ENGAGEMENT_TZ = ZoneInfo("America/Denver")
+
+
+def _event_chip_label(name: str, event_date: datetime.date | None) -> str:
+    """Event chip text: "NetTrek NYC" + 2026 -> "NetTrek NYC 2026".
+
+    The year is not appended when the name already carries it (imports often
+    name events "... 2026"), nor when the event has no date."""
+    name = name.strip()
+    if event_date is None:
+        return name
+    year = str(event_date.year)
+    if re.search(rf"\b{year}\b", name):
+        return name
+    return f"{name} {year}"
+
+
+def build_engagement_history(
+    interaction_rows: Iterable[tuple[str | None, datetime.datetime | None]],
+    event_rows: Iterable[tuple[str | None, datetime.date | None]],
+) -> list[EngagementHistoryItem]:
+    """Derive the profile's "Engagement history" chips (api#715).
+
+    ``interaction_rows`` are ``(interaction_type, interaction_date_time)`` for
+    EVERY interaction on the alum; ``event_rows`` are ``(event_name,
+    event_date)`` for every attendance. Interaction types collapse to one chip
+    each, case-insensitively (the newest spelling wins the label); events
+    collapse by their chip text. Each chip's ``dates`` are distinct and newest
+    first. Interaction chips come first, then events, each group ordered by
+    its newest date (undated last). Pure -- nothing is stored, so removing the
+    source row removes the chip."""
+
+    def _collapse(
+        kind: str, rows: Iterable[tuple[str, datetime.date | None]]
+    ) -> list[EngagementHistoryItem]:
+        groups: dict[str, tuple[str, set[datetime.date]]] = {}
+        order: list[str] = []
+        for label, day in rows:
+            key = label.casefold()
+            if key not in groups:
+                groups[key] = (label, set())
+                order.append(key)
+            if day is not None:
+                groups[key][1].add(day)
+        items = [
+            EngagementHistoryItem(
+                kind=kind,  # type: ignore[arg-type]
+                label=groups[k][0],
+                dates=sorted(groups[k][1], reverse=True),
+            )
+            for k in order
+        ]
+        # Stable sort: newest-dated chip first, undated chips keep input order
+        # at the end.
+        items.sort(
+            key=lambda it: it.dates[0] if it.dates else datetime.date.min,
+            reverse=True,
+        )
+        return items
+
+    def _local_day(value: datetime.datetime | None) -> datetime.date | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.UTC)
+        return value.astimezone(_ENGAGEMENT_TZ).date()
+
+    # Newest first so the newest spelling of a type becomes the label.
+    interactions = sorted(
+        (
+            (t.strip(), _local_day(when))
+            for t, when in interaction_rows
+            if t and t.strip()
+        ),
+        key=lambda r: r[1] or datetime.date.min,
+        reverse=True,
+    )
+    events = sorted(
+        (
+            (_event_chip_label(name, day), day)
+            for name, day in event_rows
+            if name and name.strip()
+        ),
+        key=lambda r: r[1] or datetime.date.min,
+        reverse=True,
+    )
+    return _collapse("interaction", interactions) + _collapse("event", events)
+
+
+async def _interaction_type_rows(
+    session: AsyncSession, alumni_id: int
+) -> list[tuple[str | None, datetime.datetime | None]]:
+    """``(interaction_type, interaction_date_time)`` for every interaction on
+    the alum, uncapped -- the Engagement history input (api#715)."""
+    rows = (
+        await session.execute(
+            select(
+                Interaction.interaction_type, Interaction.interaction_date_time
+            ).where(Interaction.alumni_id == alumni_id)
+        )
+    ).all()
+    return [(t, when) for t, when in rows]
+
+
+async def engagement_history(
+    session: AsyncSession, alumni_id: int
+) -> list[EngagementHistoryItem]:
+    """The Engagement history chips for one alum, read fresh from the
+    interactions and event-attendance rows (two narrow queries).
+
+    ``get_profile`` builds the same list from rows it already loaded; this
+    stand-alone form exists so the derive-at-read contract can be exercised
+    against real rows."""
+    events = (
+        await session.execute(
+            select(Event.event_name, Event.event_date)
+            .join(EventAttendance, EventAttendance.event_id == Event.event_id)
+            .where(EventAttendance.alumni_id == alumni_id)
+        )
+    ).all()
+    return build_engagement_history(
+        await _interaction_type_rows(session, alumni_id),
+        [(name, day) for name, day in events],
+    )
 
 
 async def _pay_it_forward_summary(
@@ -573,6 +705,9 @@ async def get_profile(
             .limit(50)
         )
     ).all()
+    # Engagement history (api#715) needs EVERY interaction's type + date, not
+    # just the 50 above -- one narrow column query, grouped in Python.
+    interaction_type_rows = await _interaction_type_rows(session, alumni_id)
     # Tasks are admin-only: skip the query entirely for view_only callers so the
     # data never leaves the API (the profile page also hides the panel for them).
     tasks = (
@@ -735,6 +870,13 @@ async def get_profile(
             )
             for ev, status in event_rows
         ],
+        # Same caller, same data as `interactions` + `events` above (type, date,
+        # event name): visible to every role that can read the profile, and
+        # untouched by the view_only minimization because it holds no notes.
+        engagement_history=build_engagement_history(
+            interaction_type_rows,
+            [(ev.event_name, ev.event_date) for ev, _status in event_rows],
+        ),
         audit=[
             AuditEntryRead.model_validate(a).model_copy(
                 # Prefer the snapshotted actor NAME (survives the actor's

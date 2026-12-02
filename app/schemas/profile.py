@@ -10,6 +10,7 @@ sparse record (most fields awaiting data) serializes cleanly.
 from __future__ import annotations
 
 import datetime
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -528,6 +529,24 @@ class EventAttendedRead(_Orm):
     attendance_status: str | None = None
 
 
+class EngagementHistoryItem(BaseModel):
+    """One chip in the profile's "Engagement history" row (api#715).
+
+    DERIVED at read time, never stored: one item per distinct interaction type
+    (``kind == "interaction"``, label = the type, e.g. "Coffee chat") and one per
+    event attended (``kind == "event"``, label = event name + year, e.g.
+    "NetTrek NYC 2026"). Deleting the interaction or the attendance row removes
+    the chip on the next read. ``dates`` (newest first) are what the chip's
+    hover shows; an interaction logged without a date contributes none.
+
+    Carries nothing beyond what ``interactions`` / ``events`` already disclose to
+    the same caller (type, date, event name) -- no notes, no logger."""
+
+    kind: Literal["interaction", "event"]
+    label: str
+    dates: list[datetime.date] = []
+
+
 class AuditEntryRead(_Orm):
     audit_log_id: int
     action_type: str
@@ -592,6 +611,9 @@ class ProfileRead(BaseModel):
     tasks: list[TaskRead] = []
     attachments: list[AttachmentRead] = []
     events: list[EventAttendedRead] = []
+    # "Engagement history" chips (api#715), derived from ALL of the alum's
+    # interactions (not just the 50 returned above) and event attendance.
+    engagement_history: list[EngagementHistoryItem] = []
     # Pay It Forward Fund roll-up (#403). Always present; a non-donor reads as
     # ``donation_count == 0`` with null amounts/date. Amounts are gated to
     # amount-viewers (full_access+) in the profile service.

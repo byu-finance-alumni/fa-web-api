@@ -42,6 +42,8 @@ from app.main import app
 from app.models.alumni import Alumni
 from app.models.audit import AuditLog
 from app.models.contact import AlumniContactInfo
+from app.models.survey_campaign import SurveyCampaign
+from app.models.survey_email_event import SurveyEmailEvent
 from app.models.survey_reset import SurveyResetLog
 from app.models.survey_response import SurveyResponse
 from app.models.survey_retirement import SurveyCampaignRetirement
@@ -95,6 +97,9 @@ def _ddl(conn):
             AlumniContactInfo.__table__,
             SurveySchedule.__table__,
             SurveySendLog.__table__,
+            # api#714: delete / new-cycle freeze the campaign's numbers first.
+            SurveyEmailEvent.__table__,
+            SurveyCampaign.__table__,
         ],
     )
     # Hand-written for the same reason as `survey_responses` below: the service

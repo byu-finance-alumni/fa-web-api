@@ -36,6 +36,7 @@ from app.api.routes import (
     storage,
     support,
     survey,
+    survey_campaigns,
     survey_new_people,
     tasks,
     vocabulary,
@@ -262,6 +263,7 @@ app.include_router(support.router)
 app.include_router(support.admin_router)
 app.include_router(survey.router)
 app.include_router(survey_new_people.router)
+app.include_router(survey_campaigns.router)
 app.include_router(storage.router)
 app.include_router(webhooks.router)
 

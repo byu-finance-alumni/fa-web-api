@@ -44,6 +44,11 @@ from app.models.opportunity_link_digest import (
 )
 from app.models.role_capability import RoleCapability
 from app.models.service_incident import ServiceIncident
+from app.models.survey_campaign import (
+    SurveyCampaign,
+    SurveyCampaignGroup,
+    SurveyCampaignGroupMember,
+)
 from app.models.survey_email_event import SurveyEmailEvent
 from app.models.survey_email_message import SurveyEmailMessage
 from app.models.survey_one_off import SurveyOneOff, SurveyOneOffSendLog
@@ -97,6 +102,9 @@ __all__ = [
     "StatusLabel",
     "Survey",
     "SurveyCampaignRetirement",
+    "SurveyCampaign",
+    "SurveyCampaignGroup",
+    "SurveyCampaignGroupMember",
     "SurveyEmailEvent",
     "SurveyEmailMessage",
     "SurveyOneOff",

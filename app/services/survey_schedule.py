@@ -71,7 +71,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import case, func, not_, null, select, update
+from sqlalchemy import case, func, not_, null, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import email_reach
@@ -242,42 +242,33 @@ async def _sent_counts_by_stage(
 _ALL_STAGES = (STAGE_INITIAL, STAGE_REMINDER_1, STAGE_REMINDER_2)
 
 
-def _cycle_non_responders():
+def _cycle_non_responders(
+    cycles: dict[int, int] | None = None, as_of: datetime.datetime | None = None
+):
     """``(graduation_year, alumni_id, last_sent_at)`` for everyone who completed
     their year's CURRENT campaign without replying — the manual-follow-up set.
 
+    ``cycles`` / ``as_of`` ask the same question of an explicit past cycle as it
+    stood at a past moment (see :func:`_cycle_sends`).
+
     Everything is decided in SQL (a correlated NOT EXISTS + a HAVING over the
     send log), so it stays one query whatever the cohort size."""
-    replied = (
-        select(SurveyResponse.survey_response_id)
-        .where(
-            SurveyResponse.alumni_id == SurveySendLog.alumni_id,
-            SurveyResponse.submitted_at >= survey_email._resurvey_cutoff(),
-            SurveyResponse.status.in_(survey_email.RESPONDED_STATUSES),
-            # A reply an engineer reset has superseded no longer counts as a
-            # reply anywhere (#395) — including here, or the call sheet would
-            # disagree with the send about who still owes us an answer.
-            survey_email.response_not_superseded(),
-        )
-        .exists()
+    # A reply an engineer reset has superseded no longer counts as a reply
+    # anywhere (#395) — `_qualifying_reply` applies that rule, so the call sheet
+    # agrees with the send about who still owes us an answer.
+    replied = _qualifying_reply(survey_email.RESPONDED_STATUSES, as_of)
+    stmt = select(
+        SurveySendLog.graduation_year,
+        SurveySendLog.alumni_id,
+        func.max(SurveySendLog.sent_at).label("last_sent_at"),
     )
+    # The cycle scope (only log rows of the campaign in question — drop it and
+    # the count becomes an all-time one) and the reset rule: pre-reset sends do
+    # not count toward the three stages either (#395). Someone reset
+    # mid-campaign is owed the whole campaign again, so they are not a
+    # finished-and-silent follow-up case until it has run.
     return (
-        select(
-            SurveySendLog.graduation_year,
-            SurveySendLog.alumni_id,
-            func.max(SurveySendLog.sent_at).label("last_sent_at"),
-        )
-        # The cycle scope: only log rows belonging to the campaign the year is
-        # on RIGHT NOW. Drop this join and the count becomes an all-time one.
-        .join(
-            SurveySchedule,
-            (SurveySchedule.graduation_year == SurveySendLog.graduation_year)
-            & (SurveySchedule.cycle_seq == SurveySendLog.cycle_seq),
-        )
-        # Pre-reset sends do not count toward the three stages either (#395).
-        # Someone reset mid-campaign is owed the whole campaign again, so they
-        # are not a finished-and-silent follow-up case until it has run.
-        .where(survey_email.send_not_superseded())
+        _cycle_sends(stmt, cycles, as_of)
         .where(~replied)
         .group_by(SurveySendLog.graduation_year, SurveySendLog.alumni_id)
         .having(func.count(func.distinct(SurveySendLog.stage)) == len(_ALL_STAGES))
@@ -293,27 +284,55 @@ _CONFIRMED_STATUSES = (survey_email.STATUS_CONFIRMED,)
 
 
 def _current_cycle_sends(stmt):
-    """Scope a select over ``survey_send_log`` to each year's CURRENT campaign.
+    """Scope a select over ``survey_send_log`` to each year's CURRENT campaign."""
+    return _cycle_sends(stmt)
+
+
+def _cycle_sends(
+    stmt, cycles: dict[int, int] | None = None, as_of: datetime.datetime | None = None
+):
+    """Scope a select over ``survey_send_log`` to one campaign per year.
+
+    ``cycles=None`` is each year's CURRENT campaign (the schedule's
+    ``cycle_seq``) — the Progress table. ``cycles={year: cycle_seq}`` is an
+    explicit, possibly past, campaign per year, and ``as_of`` reads it as it
+    stood at that moment (sends up to then; resets after it ignored) — how a
+    campaign frozen without its full Progress row is reconstructed.
 
     The cycle join and the reset rule that every progress number shares — the
     counts in :func:`_cycle_progress` and the names behind two of them in
     :func:`_cycle_responders` (#836). Both are built on this so the list under a
     count cannot be scoped differently from the count itself.
 
-    The join is the #357 cycle scope, identical to `_cycle_non_responders`:
+    The join is the #357 cycle scope, shared with `_cycle_non_responders`:
     without it the counts become all-time and a year on its second campaign
     reports last year's replies as this year's. Pre-reset sends are dropped
     (#395): someone an engineer reset is owed the campaign again, so their old
     emails must not inflate the denominator."""
-    return stmt.join(
-        SurveySchedule,
-        (SurveySchedule.graduation_year == SurveySendLog.graduation_year)
-        & (SurveySchedule.cycle_seq == SurveySendLog.cycle_seq),
-    ).where(survey_email.send_not_superseded())
+    if cycles is None:
+        stmt = stmt.join(
+            SurveySchedule,
+            (SurveySchedule.graduation_year == SurveySendLog.graduation_year)
+            & (SurveySchedule.cycle_seq == SurveySendLog.cycle_seq),
+        )
+    else:
+        stmt = stmt.where(
+            tuple_(SurveySendLog.graduation_year, SurveySendLog.cycle_seq).in_(
+                list(cycles.items())
+            )
+        )
+    if as_of is not None:
+        stmt = stmt.where(SurveySendLog.sent_at <= as_of)
+    return stmt.where(survey_email.send_not_superseded(as_of))
 
 
-def _qualifying_reply(status_filter: tuple[str, ...]):
+def _qualifying_reply(
+    status_filter: tuple[str, ...], as_of: datetime.datetime | None = None
+):
     """Correlated EXISTS: this send-log row's alumnus has replied.
+
+    ``as_of``: replied BY that moment — the 365-day window ends there, later
+    submissions do not count and later resets do not supersede.
 
     The SAME definition of "replied" the sender and the follow-up list use — a
     reply inside the re-survey window, in a status that counts, not superseded by
@@ -330,19 +349,20 @@ def _qualifying_reply(status_filter: tuple[str, ...]):
     is not a reply at all. Widening ``RESPONDED_STATUSES`` to reach the rejected
     ones would be the drift this shared helper exists to prevent.
     """
-    return (
-        select(SurveyResponse.survey_response_id)
-        .where(
-            SurveyResponse.alumni_id == SurveySendLog.alumni_id,
-            SurveyResponse.submitted_at >= survey_email._resurvey_cutoff(),
-            SurveyResponse.status.in_(status_filter),
-            survey_email.response_not_superseded(),
-        )
-        .exists()
+    stmt = select(SurveyResponse.survey_response_id).where(
+        SurveyResponse.alumni_id == SurveySendLog.alumni_id,
+        SurveyResponse.submitted_at >= survey_email._resurvey_cutoff(as_of),
+        SurveyResponse.status.in_(status_filter),
+        survey_email.response_not_superseded(as_of),
     )
+    if as_of is not None:
+        stmt = stmt.where(SurveyResponse.submitted_at <= as_of)
+    return stmt.exists()
 
 
-def _cycle_progress():
+def _cycle_progress(
+    cycles: dict[int, int] | None = None, as_of: datetime.datetime | None = None
+):
     """``(graduation_year, recipients, replied, awaiting_review, applied,
     rejected, confirmed)`` per year, for the campaign each year is on RIGHT NOW.
 
@@ -386,11 +406,11 @@ def _cycle_progress():
     same alum legitimately appears under ``rejected`` and under
     ``non_responders``.
     """
-    replied = _qualifying_reply(_REPLIED_STATUSES)
-    pending = _qualifying_reply((survey_email.STATUS_PENDING,))
-    applied = _qualifying_reply((survey_email.STATUS_APPLIED,))
-    rejected = _qualifying_reply((survey_email.STATUS_REJECTED,))
-    confirmed = _qualifying_reply(_CONFIRMED_STATUSES)
+    replied = _qualifying_reply(_REPLIED_STATUSES, as_of)
+    pending = _qualifying_reply((survey_email.STATUS_PENDING,), as_of)
+    applied = _qualifying_reply((survey_email.STATUS_APPLIED,), as_of)
+    rejected = _qualifying_reply((survey_email.STATUS_REJECTED,), as_of)
+    confirmed = _qualifying_reply(_CONFIRMED_STATUSES, as_of)
     counts = (
         select(
             SurveySendLog.graduation_year,
@@ -413,16 +433,18 @@ def _cycle_progress():
         )
         .group_by(SurveySendLog.graduation_year)
     )
-    return _current_cycle_sends(counts)
+    return _cycle_sends(counts, cycles, as_of)
 
 
 async def _progress_counts(
     session: AsyncSession,
+    cycles: dict[int, int] | None = None,
+    as_of: datetime.datetime | None = None,
 ) -> dict[int, tuple[int, int, int, int, int, int]]:
     """``{year: (recipients, replied, awaiting_review, applied, rejected,
     confirmed)}`` in ONE query, so the console's table costs a fixed number of
     round trips however many years exist."""
-    rows = (await session.execute(_cycle_progress())).all()
+    rows = (await session.execute(_cycle_progress(cycles, as_of))).all()
     return {
         year: (
             int(recipients or 0),
@@ -436,7 +458,9 @@ async def _progress_counts(
     }
 
 
-def _cycle_fill_times():
+def _cycle_fill_times(
+    cycles: dict[int, int] | None = None, as_of: datetime.datetime | None = None
+):
     """``(graduation_year, median_fill_seconds)`` per year, over the CURRENT
     cycle's replies that carry a usable active fill time (#543 follow-on).
 
@@ -461,28 +485,34 @@ def _cycle_fill_times():
     public value, so the range guard here is a belt-and-braces floor that also
     drops a genuine 0 (an "instant" submission is not a fill time worth
     averaging)."""
-    return (
-        select(
-            SurveyResponse.graduation_year,
-            func.percentile_cont(0.5)
-            .within_group(SurveyResponse.fill_seconds.asc())
-            .label("median_fill_seconds"),
-        )
-        .join(
+    stmt = select(
+        SurveyResponse.graduation_year,
+        func.percentile_cont(0.5)
+        .within_group(SurveyResponse.fill_seconds.asc())
+        .label("median_fill_seconds"),
+    )
+    if cycles is None:
+        stmt = stmt.join(
             SurveySchedule,
             (SurveySchedule.graduation_year == SurveyResponse.graduation_year)
             & (SurveySchedule.cycle_seq == SurveyResponse.cycle_seq),
         )
-        .where(
-            SurveyResponse.fill_seconds.is_not(None),
-            SurveyResponse.fill_seconds > 0,
-            SurveyResponse.fill_seconds <= _FILL_SECONDS_MAX,
-            SurveyResponse.status.in_(_REPLIED_STATUSES),
-            SurveyResponse.submitted_at >= survey_email._resurvey_cutoff(),
-            survey_email.response_not_superseded(),
+    else:
+        stmt = stmt.where(
+            tuple_(SurveyResponse.graduation_year, SurveyResponse.cycle_seq).in_(
+                list(cycles.items())
+            )
         )
-        .group_by(SurveyResponse.graduation_year)
-    )
+    if as_of is not None:
+        stmt = stmt.where(SurveyResponse.submitted_at <= as_of)
+    return stmt.where(
+        SurveyResponse.fill_seconds.is_not(None),
+        SurveyResponse.fill_seconds > 0,
+        SurveyResponse.fill_seconds <= _FILL_SECONDS_MAX,
+        SurveyResponse.status.in_(_REPLIED_STATUSES),
+        SurveyResponse.submitted_at >= survey_email._resurvey_cutoff(as_of),
+        survey_email.response_not_superseded(as_of),
+    ).group_by(SurveyResponse.graduation_year)
 
 
 def _is_postgres(session: AsyncSession) -> bool:
@@ -504,7 +534,11 @@ def _is_postgres(session: AsyncSession) -> bool:
     return getattr(getattr(bind, "dialect", None), "name", None) == "postgresql"
 
 
-async def _median_fill_times(session: AsyncSession) -> dict[int, float]:
+async def _median_fill_times(
+    session: AsyncSession,
+    cycles: dict[int, int] | None = None,
+    as_of: datetime.datetime | None = None,
+) -> dict[int, float]:
     """``{year: median_fill_seconds}`` for every year with a usable fill time,
     in ONE query — a year with none is simply absent, and its schedule item
     reports ``None``. Resolved for all years at once, like the other aggregates,
@@ -514,16 +548,20 @@ async def _median_fill_times(session: AsyncSession) -> dict[int, float]:
     every item's ``median_fill_seconds`` is ``None``."""
     if not _is_postgres(session):
         return {}
-    rows = (await session.execute(_cycle_fill_times())).all()
+    rows = (await session.execute(_cycle_fill_times(cycles, as_of))).all()
     return {year: float(median) for year, median in rows if median is not None}
 
 
-async def _non_responder_counts(session: AsyncSession) -> dict[int, int]:
+async def _non_responder_counts(
+    session: AsyncSession,
+    cycles: dict[int, int] | None = None,
+    as_of: datetime.datetime | None = None,
+) -> dict[int, int]:
     """How many alumni need manual follow-up, keyed by graduation year.
 
     Resolved for EVERY year in one query, like ``_sent_counts_by_stage``, so
     listing the console's schedule table stays a fixed number of round trips."""
-    sub = _cycle_non_responders().subquery()
+    sub = _cycle_non_responders(cycles, as_of).subquery()
     stmt = select(sub.c.graduation_year, func.count()).group_by(
         sub.c.graduation_year
     )
@@ -559,9 +597,34 @@ async def current_cycle_progress(session: AsyncSession) -> dict[int, CycleProgre
     """``{year: CycleProgress}`` for every scheduled year, in a fixed number of
     queries. A year with no sends yet reads as zeros, as on the Progress table."""
     years = (await session.execute(select(SurveySchedule.graduation_year))).scalars().all()
-    progress = await _progress_counts(session)
-    non_responders = await _non_responder_counts(session)
-    fill_medians = await _median_fill_times(session)
+    return await _cycle_progress_rows(session, list(years), None, None)
+
+
+async def cycle_progress(
+    session: AsyncSession, cycles: dict[int, int], *, as_of: datetime.datetime
+) -> dict[int, CycleProgress]:
+    """``{year: CycleProgress}`` for an explicit cycle per year, AS OF a moment.
+
+    The Progress table's row for a campaign as it stood at ``as_of`` — the same
+    aggregates and rules as :func:`current_cycle_progress`, scoped to
+    ``cycles`` (``{graduation_year: cycle_seq}``) instead of each year's current
+    cycle: that cycle's send-log rows sent by ``as_of``, replies submitted by
+    ``as_of`` (365-day window ending there), resets after ``as_of`` ignored.
+    Used to fill in campaigns frozen before the full row was saved."""
+    if as_of.tzinfo is None:  # SQLite hands timestamptz back naive
+        as_of = as_of.replace(tzinfo=datetime.UTC)
+    return await _cycle_progress_rows(session, list(cycles), cycles, as_of)
+
+
+async def _cycle_progress_rows(
+    session: AsyncSession,
+    years: list[int],
+    cycles: dict[int, int] | None,
+    as_of: datetime.datetime | None,
+) -> dict[int, CycleProgress]:
+    progress = await _progress_counts(session, cycles, as_of)
+    non_responders = await _non_responder_counts(session, cycles, as_of)
+    fill_medians = await _median_fill_times(session, cycles, as_of)
     out: dict[int, CycleProgress] = {}
     for year in years:
         recipients, replied, awaiting, applied, rejected, confirmed = progress.get(

@@ -23,9 +23,10 @@ from __future__ import annotations
 import datetime
 import logging
 
-from sqlalchemy import case, delete, func, select, tuple_
+from sqlalchemy import case, delete, func, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.errors import ConflictError, NotFoundError
 from app.models.audit import AuditLog
@@ -49,6 +50,7 @@ from app.schemas.survey_campaign import (
     SurveyCampaignHistoryItem,
     SurveyCampaignProgressRow,
     SurveyCampaignProgressTotals,
+    SurveyCampaignRoundProgress,
 )
 from app.services import survey_email
 
@@ -65,6 +67,7 @@ __all__ = [
     "list_group_progress",
     "list_groups",
     "list_history",
+    "list_round_progress",
     "remove_from_group",
     "rename_group",
     "set_label",
@@ -489,6 +492,159 @@ def _progress_totals(rows: list[SurveyCampaignProgressRow]) -> SurveyCampaignPro
     )
 
 
+def _frozen_progress_row(c: SurveyCampaign) -> SurveyCampaignProgressRow:
+    """A frozen campaign as a Progress row, exactly as saved."""
+    year, cycle = c.graduation_year, c.cycle_seq
+    return SurveyCampaignProgressRow(
+        survey_campaign_id=c.survey_campaign_id,
+        graduation_year=year,
+        cycle_seq=cycle,
+        label=c.label or default_label(year, cycle, c.start_date),
+        live=False,
+        status=c.final_status,
+        start_date=c.start_date,
+        end_date=c.end_date,
+        recipients=c.sent or 0,
+        replied=c.filled_out or 0,
+        confirmed=c.confirmed,
+        no_reply_yet=c.no_reply_yet,
+        awaiting_review=c.awaiting_review,
+        applied=c.applied,
+        rejected=c.rejected,
+        non_responders=c.needs_follow_up,
+        median_fill_seconds=c.median_fill_seconds,
+    )
+
+
+# Columns a pre-full-freeze row is missing, and their CycleProgress source.
+_BACKFILL_COLUMNS = (
+    ("confirmed", "confirmed"),
+    ("awaiting_review", "awaiting_review"),
+    ("applied", "applied"),
+    ("rejected", "rejected"),
+    ("needs_follow_up", "non_responders"),
+    ("median_fill_seconds", "median_fill_seconds"),
+)
+
+
+async def backfill_frozen_progress(session: AsyncSession) -> int:
+    """Fill in the Progress columns of campaigns frozen before the full row was
+    saved (they kept only sent / filled_out / bounced). Returns rows filled.
+
+    Each is recomputed with :func:`survey_schedule.cycle_progress` — the Progress
+    table's own aggregates — for its year + cycle AS OF its ``frozen_at``, i.e.
+    what the table showed just before the cycle ended. Idempotent and safe:
+
+    * only rows with ``confirmed IS NULL`` are touched, so once filled a row is
+      never recomputed; the UPDATE repeats that guard, so a concurrent reader
+      cannot write twice;
+    * only NULL columns are written. Saved ``sent`` / ``filled_out`` /
+      ``bounced`` are never overwritten — if the recomputed Emailed / Replied
+      differ, the saved figures stay (and are logged), and "No reply yet" is
+      derived from the saved figures so the row stays self-consistent;
+    * any failure is rolled back and logged; the read then shows dashes as
+      before instead of failing.
+    """
+    from app.services.survey_schedule import cycle_progress
+
+    try:
+        rows = list(
+            (
+                await session.execute(
+                    select(SurveyCampaign).where(
+                        SurveyCampaign.frozen_at.is_not(None),
+                        SurveyCampaign.confirmed.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return 0
+        for c in rows:
+            year, cycle = c.graduation_year, c.cycle_seq
+            p = (await cycle_progress(session, {year: cycle}, as_of=c.frozen_at)).get(year)
+            if p is None:
+                continue
+            values: dict[str, object] = {}
+            sent, filled = c.sent, c.filled_out
+            if sent is None:
+                values["sent"] = sent = p.recipients
+            if filled is None:
+                values["filled_out"] = filled = p.replied
+            if (sent, filled) != (p.recipients, p.replied):
+                log.warning(
+                    "survey campaign %s (year %s cycle %s): saved emailed/replied %s/%s "
+                    "differ from recomputed %s/%s; keeping the saved figures",
+                    c.survey_campaign_id,
+                    year,
+                    cycle,
+                    sent,
+                    filled,
+                    p.recipients,
+                    p.replied,
+                )
+            if c.no_reply_yet is None:
+                values["no_reply_yet"] = max(0, sent - filled)
+            for column, source in _BACKFILL_COLUMNS:
+                if getattr(c, column) is None:
+                    values[column] = getattr(p, source)
+            await session.execute(
+                update(SurveyCampaign)
+                .where(
+                    SurveyCampaign.survey_campaign_id == c.survey_campaign_id,
+                    SurveyCampaign.confirmed.is_(None),
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            # Mirror onto the loaded object WITHOUT dirtying it (the guarded
+            # UPDATE above is the only write).
+            for column, value in values.items():
+                set_committed_value(c, column, value)
+        await session.commit()
+        log.info("survey campaigns: filled the Progress columns of %d frozen row(s)", len(rows))
+        return len(rows)
+    except Exception:  # noqa: BLE001 - a backfill must never break the read
+        log.exception("survey campaigns: Progress backfill failed; showing saved columns")
+        await session.rollback()
+        return 0
+
+
+async def list_round_progress(session: AsyncSession) -> list[SurveyCampaignRoundProgress]:
+    """Previous campaigns "pushed down" under the Progress table: every frozen
+    campaign, grouped by the day its cycle ended (one "Start new cycle" press =
+    one round), newest round first, each as a copy of the Progress table —
+    newest cohort first, plus the "All years" total.
+
+    Two queries (plus a one-time backfill of rows frozen before the full row was
+    saved). Numbers only; nothing per person."""
+    await backfill_frozen_progress(session)
+    frozen = (
+        (
+            await session.execute(
+                select(SurveyCampaign)
+                .where(SurveyCampaign.frozen_at.is_not(None))
+                .order_by(
+                    SurveyCampaign.graduation_year.desc(),
+                    SurveyCampaign.cycle_seq.desc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_day: dict[datetime.date, list[SurveyCampaignProgressRow]] = {}
+    for c in frozen:
+        ended = c.end_date or c.frozen_at.date()
+        by_day.setdefault(ended, []).append(_frozen_progress_row(c))
+    return [
+        SurveyCampaignRoundProgress(ended_on=day, rows=rows, totals=_progress_totals(rows))
+        for day, rows in sorted(by_day.items(), key=lambda kv: kv[0], reverse=True)
+    ]
+
+
 async def list_group_progress(session: AsyncSession) -> list[SurveyCampaignGroupProgress]:
     """Every group, newest first, as a copy of the Campaign Progress table.
 
@@ -506,6 +662,7 @@ async def list_group_progress(session: AsyncSession) -> list[SurveyCampaignGroup
     Numbers only; nothing per person."""
     from app.services.survey_schedule import current_cycle_progress
 
+    await backfill_frozen_progress(session)
     groups = list(
         (
             await session.execute(
@@ -561,25 +718,7 @@ async def list_group_progress(session: AsyncSession) -> list[SurveyCampaignGroup
     for c in campaigns.values():
         year, cycle = c.graduation_year, c.cycle_seq
         if c.frozen_at is not None:
-            rows_by_id[c.survey_campaign_id] = SurveyCampaignProgressRow(
-                survey_campaign_id=c.survey_campaign_id,
-                graduation_year=year,
-                cycle_seq=cycle,
-                label=c.label or default_label(year, cycle, c.start_date),
-                live=False,
-                status=c.final_status,
-                start_date=c.start_date,
-                end_date=c.end_date,
-                recipients=c.sent or 0,
-                replied=c.filled_out or 0,
-                confirmed=c.confirmed,
-                no_reply_yet=c.no_reply_yet,
-                awaiting_review=c.awaiting_review,
-                applied=c.applied,
-                rejected=c.rejected,
-                non_responders=c.needs_follow_up,
-                median_fill_seconds=c.median_fill_seconds,
-            )
+            rows_by_id[c.survey_campaign_id] = _frozen_progress_row(c)
             continue
         sched = schedules.get(year)
         if sched is not None and sched.cycle_seq == cycle:

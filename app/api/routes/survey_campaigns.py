@@ -4,9 +4,13 @@
   only. On the read-only progress gate (``surveys.progress``, which
   ``surveys.manage`` also satisfies) because the Survey tab's Progress view
   shows it, students included. It names nobody.
-* Everything that WRITES — renaming a campaign, and every group route — is
-  engineer-only (``RequireEngineer``), enforced here, not in the UI. Group
-  reads are engineer-only too: groups are the engineer's comparison workspace.
+* ``GET /survey/campaign-groups/progress`` — every group as a copy of the
+  Campaign Progress table (the Survey tab's group boxes). Same progress gate,
+  students included; numbers only, names nobody.
+* Everything that WRITES — renaming a campaign, and every other group route —
+  is engineer-only (``RequireEngineer``), enforced here, not in the UI. The
+  engineer console's own group list (``GET /survey/campaign-groups``) stays
+  engineer-only too.
 
 Engineer writes audit through ``AuditLog``; the ``before_flush`` hook moves an
 engineer's rows into ``engineer_action_log``.
@@ -25,6 +29,7 @@ from app.schemas.survey_campaign import (
     SurveyCampaignGroupAddRequest,
     SurveyCampaignGroupItem,
     SurveyCampaignGroupNameRequest,
+    SurveyCampaignGroupProgress,
     SurveyCampaignHistoryItem,
     SurveyCampaignLabelUpdate,
 )
@@ -66,6 +71,17 @@ async def list_campaign_groups(
 ) -> list[SurveyCampaignGroupItem]:
     """Every campaign group with its campaigns and totals (engineer only)."""
     return await survey_campaign_history.list_groups(session)
+
+
+@router.get("/campaign-groups/progress", response_model=list[SurveyCampaignGroupProgress])
+async def list_campaign_group_progress(
+    user: RequireSurveysProgress, session: SessionDep
+) -> list[SurveyCampaignGroupProgress]:
+    """Every campaign group, newest first, each as a Campaign Progress table:
+    one row per campaign plus an "All years" total (read-only; progress viewers,
+    students included). Live campaigns are computed with the Progress table's
+    own code; past ones are as saved when their cycle ended."""
+    return await survey_campaign_history.list_group_progress(session)
 
 
 @router.post("/campaign-groups", response_model=SurveyCampaignGroupItem, status_code=201)

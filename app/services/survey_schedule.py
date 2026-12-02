@@ -69,6 +69,7 @@ import datetime
 import io
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from sqlalchemy import case, func, not_, null, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -527,6 +528,56 @@ async def _non_responder_counts(session: AsyncSession) -> dict[int, int]:
         sub.c.graduation_year
     )
     return {year: n for year, n in (await session.execute(stmt)).all()}
+
+
+@dataclass(frozen=True)
+class CycleProgress:
+    """One graduation year's Campaign Progress row, for its CURRENT cycle.
+
+    Exactly the numbers ``GET /survey/schedules`` puts on that year's item
+    (``recipients`` ... ``median_fill_seconds``), from the same three
+    aggregates :func:`list_schedules` uses. The campaign-group boxes (live
+    campaigns) and the freeze that ends a cycle read this, so neither can drift
+    from the Progress table."""
+
+    recipients: int
+    replied: int
+    awaiting_review: int
+    applied: int
+    rejected: int
+    confirmed: int
+    non_responders: int
+    median_fill_seconds: float | None
+
+    @property
+    def no_reply_yet(self) -> int:
+        """The table's "No reply yet": emailed minus replied, never negative."""
+        return max(0, self.recipients - self.replied)
+
+
+async def current_cycle_progress(session: AsyncSession) -> dict[int, CycleProgress]:
+    """``{year: CycleProgress}`` for every scheduled year, in a fixed number of
+    queries. A year with no sends yet reads as zeros, as on the Progress table."""
+    years = (await session.execute(select(SurveySchedule.graduation_year))).scalars().all()
+    progress = await _progress_counts(session)
+    non_responders = await _non_responder_counts(session)
+    fill_medians = await _median_fill_times(session)
+    out: dict[int, CycleProgress] = {}
+    for year in years:
+        recipients, replied, awaiting, applied, rejected, confirmed = progress.get(
+            year, (0, 0, 0, 0, 0, 0)
+        )
+        out[year] = CycleProgress(
+            recipients=recipients,
+            replied=replied,
+            awaiting_review=awaiting,
+            applied=applied,
+            rejected=rejected,
+            confirmed=confirmed,
+            non_responders=int(non_responders.get(year, 0)),
+            median_fill_seconds=fill_medians.get(year),
+        )
+    return out
 
 
 async def _non_responder_count(

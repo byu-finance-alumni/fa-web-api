@@ -44,8 +44,11 @@ from app.models.survey_email_event import (
 from app.models.survey_schedule import SurveySchedule, SurveySendLog
 from app.schemas.survey_campaign import (
     SurveyCampaignGroupItem,
+    SurveyCampaignGroupProgress,
     SurveyCampaignGroupTotals,
     SurveyCampaignHistoryItem,
+    SurveyCampaignProgressRow,
+    SurveyCampaignProgressTotals,
 )
 from app.services import survey_email
 
@@ -59,6 +62,7 @@ __all__ = [
     "default_label",
     "delete_group",
     "freeze_current_cycle",
+    "list_group_progress",
     "list_groups",
     "list_history",
     "remove_from_group",
@@ -201,9 +205,14 @@ async def freeze_current_cycle(
     A cycle that emailed nobody was never a campaign: its live row (if any) is
     dropped rather than frozen at zeros, so a mistyped schedule that was then
     re-cycled does not clutter the history. Returns the frozen row, or None."""
+    from app.services.survey_schedule import current_cycle_progress
+
     year = sched.graduation_year
     cycle = sched.cycle_seq
     counts = await _live_counts(session, [(year, cycle)])
+    # The year's Progress row as the table shows it right now — ``sched`` is
+    # still on this cycle (callers freeze BEFORE advancing / deleting it).
+    progress = (await current_cycle_progress(session)).get(year)
     row = (
         await session.execute(
             select(SurveyCampaign).where(
@@ -215,6 +224,10 @@ async def freeze_current_cycle(
     if row is not None and row.frozen_at is not None:
         return row  # already frozen; never overwrite a saved campaign
     sent, filled, bounced, _first = counts.get((year, cycle), (0, 0, 0, None))
+    if progress is not None:
+        # Same definitions; take the Progress table's own figures so the frozen
+        # row is exactly what it showed.
+        sent, filled = progress.recipients, progress.replied
     if sent == 0:
         if row is not None:
             await session.delete(row)
@@ -233,6 +246,15 @@ async def freeze_current_cycle(
     row.opened = None
     row.filled_out = filled
     row.bounced = bounced
+    if progress is not None:
+        # The rest of the Progress row, so a past campaign can fill every column.
+        row.confirmed = progress.confirmed
+        row.no_reply_yet = progress.no_reply_yet
+        row.awaiting_review = progress.awaiting_review
+        row.applied = progress.applied
+        row.rejected = progress.rejected
+        row.needs_follow_up = progress.non_responders
+        row.median_fill_seconds = progress.median_fill_seconds
     return row
 
 
@@ -435,6 +457,181 @@ async def list_groups(session: AsyncSession) -> list[SurveyCampaignGroupItem]:
                 created_at=g.created_at,
                 campaigns=items,
                 totals=_totals(items),
+            )
+        )
+    return out
+
+
+# ------------------------------------------- group boxes (Survey tab) ------
+
+_PROGRESS_TOTAL_FIELDS = (
+    "confirmed",
+    "no_reply_yet",
+    "awaiting_review",
+    "applied",
+    "rejected",
+    "non_responders",
+)
+
+
+def _progress_totals(rows: list[SurveyCampaignProgressRow]) -> SurveyCampaignProgressTotals:
+    """Sum each column down the group, as the Progress table's "All years" row
+    does. A column any campaign lacks (frozen before the full row was saved)
+    totals ``None`` rather than a sum that silently skips that campaign."""
+    optional: dict[str, int | None] = {}
+    for field in _PROGRESS_TOTAL_FIELDS:
+        vals = [getattr(r, field) for r in rows]
+        optional[field] = None if any(v is None for v in vals) else sum(vals)
+    return SurveyCampaignProgressTotals(
+        recipients=sum(r.recipients for r in rows),
+        replied=sum(r.replied for r in rows),
+        **optional,
+    )
+
+
+async def list_group_progress(session: AsyncSession) -> list[SurveyCampaignGroupProgress]:
+    """Every group, newest first, as a copy of the Campaign Progress table.
+
+    A fixed number of queries however many groups there are: groups, members,
+    their campaigns, the schedules, and the Progress aggregates once.
+
+    * LIVE campaign on its year's current cycle: the year's Progress row,
+      computed by :func:`survey_schedule.current_cycle_progress` — the same
+      aggregates the Progress table is built from, so the two always agree.
+    * FROZEN campaign: the numbers saved when its cycle ended. One frozen before
+      the full row was saved has only Emailed / Replied; the rest is ``None``.
+    * A live row left behind on a cycle that is no longer current (an advance
+      that predates api#714): Emailed / Replied for its own cycle, rest ``None``.
+
+    Numbers only; nothing per person."""
+    from app.services.survey_schedule import current_cycle_progress
+
+    groups = list(
+        (
+            await session.execute(
+                select(SurveyCampaignGroup).order_by(
+                    SurveyCampaignGroup.created_at.desc(),
+                    SurveyCampaignGroup.survey_campaign_group_id.desc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not groups:
+        return []
+    members = (
+        await session.execute(
+            select(
+                SurveyCampaignGroupMember.survey_campaign_group_id,
+                SurveyCampaignGroupMember.survey_campaign_id,
+            )
+        )
+    ).all()
+    campaign_ids = {cid for _g, cid in members}
+    campaigns: dict[int, SurveyCampaign] = {}
+    if campaign_ids:
+        campaigns = {
+            c.survey_campaign_id: c
+            for c in (
+                await session.execute(
+                    select(SurveyCampaign).where(
+                        SurveyCampaign.survey_campaign_id.in_(campaign_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        }
+    schedules = {
+        s.graduation_year: s
+        for s in (await session.execute(select(SurveySchedule))).scalars().all()
+    }
+    live = [c for c in campaigns.values() if c.frozen_at is None]
+    current = await current_cycle_progress(session) if live else {}
+    stale_pairs = [
+        (c.graduation_year, c.cycle_seq)
+        for c in live
+        if (sched := schedules.get(c.graduation_year)) is None
+        or sched.cycle_seq != c.cycle_seq
+    ]
+    stale = await _live_counts(session, stale_pairs)
+
+    rows_by_id: dict[int, SurveyCampaignProgressRow] = {}
+    for c in campaigns.values():
+        year, cycle = c.graduation_year, c.cycle_seq
+        if c.frozen_at is not None:
+            rows_by_id[c.survey_campaign_id] = SurveyCampaignProgressRow(
+                survey_campaign_id=c.survey_campaign_id,
+                graduation_year=year,
+                cycle_seq=cycle,
+                label=c.label or default_label(year, cycle, c.start_date),
+                live=False,
+                status=c.final_status,
+                start_date=c.start_date,
+                end_date=c.end_date,
+                recipients=c.sent or 0,
+                replied=c.filled_out or 0,
+                confirmed=c.confirmed,
+                no_reply_yet=c.no_reply_yet,
+                awaiting_review=c.awaiting_review,
+                applied=c.applied,
+                rejected=c.rejected,
+                non_responders=c.needs_follow_up,
+                median_fill_seconds=c.median_fill_seconds,
+            )
+            continue
+        sched = schedules.get(year)
+        if sched is not None and sched.cycle_seq == cycle:
+            p = current.get(year)
+            rows_by_id[c.survey_campaign_id] = SurveyCampaignProgressRow(
+                survey_campaign_id=c.survey_campaign_id,
+                graduation_year=year,
+                cycle_seq=cycle,
+                label=c.label or default_label(year, cycle, sched.start_date),
+                live=True,
+                status=sched.status,
+                start_date=sched.start_date,
+                recipients=p.recipients if p else 0,
+                replied=p.replied if p else 0,
+                confirmed=p.confirmed if p else 0,
+                no_reply_yet=p.no_reply_yet if p else 0,
+                awaiting_review=p.awaiting_review if p else 0,
+                applied=p.applied if p else 0,
+                rejected=p.rejected if p else 0,
+                non_responders=p.non_responders if p else 0,
+                median_fill_seconds=p.median_fill_seconds if p else None,
+            )
+            continue
+        sent, filled, _bounced, first = stale.get((year, cycle), (0, 0, 0, None))
+        rows_by_id[c.survey_campaign_id] = SurveyCampaignProgressRow(
+            survey_campaign_id=c.survey_campaign_id,
+            graduation_year=year,
+            cycle_seq=cycle,
+            label=c.label or default_label(year, cycle, first),
+            live=True,
+            status="ended",
+            start_date=first,
+            recipients=sent,
+            replied=filled,
+        )
+
+    out: list[SurveyCampaignGroupProgress] = []
+    for g in groups:
+        rows = [
+            rows_by_id[cid]
+            for gid, cid in members
+            if gid == g.survey_campaign_group_id and cid in rows_by_id
+        ]
+        # Newest cohort first, like the Progress table; newest cycle first within a year.
+        rows.sort(key=lambda r: (r.graduation_year, r.cycle_seq), reverse=True)
+        out.append(
+            SurveyCampaignGroupProgress(
+                survey_campaign_group_id=g.survey_campaign_group_id,
+                name=g.name,
+                created_at=g.created_at,
+                rows=rows,
+                totals=_progress_totals(rows),
             )
         )
     return out

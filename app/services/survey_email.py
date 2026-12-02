@@ -172,8 +172,11 @@ RESPONDED_STATUSES: tuple[str, ...] = (STATUS_PENDING, STATUS_APPLIED, STATUS_CO
 #   Exact integer identity, no clock involved.
 
 
-def response_not_superseded():
+def response_not_superseded(as_of: datetime.datetime | None = None):
     """Correlated NOT EXISTS: no reset has happened since this response.
+
+    ``as_of`` (a past campaign's freeze time) ignores resets made after it, so a
+    past campaign is read as it stood then rather than as later resets left it.
 
     Compares `survey_responses.submitted_at` against the alum's reset times, so
     the response row itself is never touched. A response submitted AFTER the
@@ -185,31 +188,32 @@ def response_not_superseded():
     still counting as a reply, i.e. the alum stays blocked and the engineer sees
     it and resets again — the safe direction to be wrong in.
     """
-    return ~(
-        select(SurveyResetLog.survey_reset_id)
-        .where(
-            SurveyResetLog.alumni_id == SurveyResponse.alumni_id,
-            SurveyResetLog.reset_at >= SurveyResponse.submitted_at,
-        )
-        .exists()
+    resets = select(SurveyResetLog.survey_reset_id).where(
+        SurveyResetLog.alumni_id == SurveyResponse.alumni_id,
+        SurveyResetLog.reset_at >= SurveyResponse.submitted_at,
     )
+    if as_of is not None:
+        resets = resets.where(SurveyResetLog.reset_at <= as_of)
+    return ~resets.exists()
 
 
-def send_not_superseded():
+def send_not_superseded(as_of: datetime.datetime | None = None):
     """Correlated NOT EXISTS: this delivered email predates no later reset.
+
+    ``as_of``: ignore resets made after that moment (see
+    :func:`response_not_superseded`).
 
     A send-log row records the alum's reset count at the moment it was claimed,
     so "superseded" is simply "a reset with a higher sequence exists" — no
     timestamps, and it agrees with the unique key by construction.
     """
-    return ~(
-        select(SurveyResetLog.survey_reset_id)
-        .where(
-            SurveyResetLog.alumni_id == SurveySendLog.alumni_id,
-            SurveyResetLog.reset_seq > SurveySendLog.reset_seq,
-        )
-        .exists()
+    resets = select(SurveyResetLog.survey_reset_id).where(
+        SurveyResetLog.alumni_id == SurveySendLog.alumni_id,
+        SurveyResetLog.reset_seq > SurveySendLog.reset_seq,
     )
+    if as_of is not None:
+        resets = resets.where(SurveyResetLog.reset_at <= as_of)
+    return ~resets.exists()
 
 
 async def reset_seq_for(session: AsyncSession, alumni_ids: list[int]) -> dict[int, int]:
@@ -288,10 +292,10 @@ def ceiling_stage_for(elapsed_days: int) -> int:
     return STAGE_REMINDER_2 if window is None else window
 
 
-def _resurvey_cutoff() -> datetime.datetime:
-    return datetime.datetime.now(datetime.UTC) - datetime.timedelta(
-        days=_RESURVEY_INTERVAL_DAYS
-    )
+def _resurvey_cutoff(as_of: datetime.datetime | None = None) -> datetime.datetime:
+    """Start of the annual reply window ending now — or ending ``as_of``."""
+    end = as_of if as_of is not None else datetime.datetime.now(datetime.UTC)
+    return end - datetime.timedelta(days=_RESURVEY_INTERVAL_DAYS)
 
 
 FIRST_CYCLE = 1

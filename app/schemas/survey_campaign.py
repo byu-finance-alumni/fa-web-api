@@ -149,3 +149,13 @@ class SurveyCampaignGroupProgress(BaseModel):
     created_at: datetime.datetime | None = None
     rows: list[SurveyCampaignProgressRow]
     totals: SurveyCampaignProgressTotals
+
+
+class SurveyCampaignRoundProgress(BaseModel):
+    """One previous round on the Survey tab: every campaign whose cycle ended on
+    ``ended_on`` (e.g. one "Start new cycle for all years" press), as a copy of
+    the Campaign Progress table. Numbers only."""
+
+    ended_on: datetime.date
+    rows: list[SurveyCampaignProgressRow]
+    totals: SurveyCampaignProgressTotals

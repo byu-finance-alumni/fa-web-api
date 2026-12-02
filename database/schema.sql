@@ -1312,6 +1312,57 @@ CREATE TABLE survey_one_off_send_log (
 CREATE INDEX IF NOT EXISTS idx_survey_one_off_send_log_sent_at ON survey_one_off_send_log (sent_at);
 CREATE INDEX IF NOT EXISTS idx_survey_one_off_send_log_resend_email_id ON survey_one_off_send_log (resend_email_id);
 
+-- Past survey campaigns (api#714): one row per (graduation_year, cycle_seq).
+-- LIVE while frozen_at IS NULL (numbers computed on read); FROZEN when the cycle
+-- ends (new cycle / delete), numbers written in the same transaction. Numbers
+-- only, no per-person data. See migrations/2026-12-02_survey_campaign_history.sql.
+CREATE TABLE survey_campaigns (
+    survey_campaign_id  bigserial PRIMARY KEY,
+    graduation_year     integer NOT NULL,
+    cycle_seq           integer NOT NULL,
+    label               varchar(120),
+    start_date          date,
+    end_date            date,
+    final_status        varchar(20),
+    frozen_at           timestamptz,
+    frozen_reason       varchar(20),
+    frozen_by_user_id   bigint,
+    sent                integer,
+    opened              integer,
+    filled_out          integer,
+    bounced             integer,
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    updated_at          timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT uq_survey_campaigns_year_cycle UNIQUE (graduation_year, cycle_seq),
+    CONSTRAINT ck_survey_campaigns_cycle CHECK (cycle_seq >= 1),
+    CONSTRAINT ck_survey_campaigns_frozen_reason CHECK (frozen_reason IS NULL OR frozen_reason IN ('new_cycle', 'deleted')),
+    CONSTRAINT ck_survey_campaigns_frozen_numbers CHECK (frozen_at IS NULL OR (sent IS NOT NULL AND filled_out IS NOT NULL AND bounced IS NOT NULL)),
+    CONSTRAINT ck_survey_campaigns_counts CHECK ((sent IS NULL OR sent >= 0) AND (opened IS NULL OR opened >= 0) AND (filled_out IS NULL OR filled_out >= 0) AND (bounced IS NULL OR bounced >= 0)),
+    CONSTRAINT fk_survey_campaigns_frozen_by FOREIGN KEY (frozen_by_user_id) REFERENCES users (user_id) ON DELETE SET NULL
+);
+
+-- Engineer-made campaign groups for comparing trends (api#714). Engineer-only.
+CREATE TABLE survey_campaign_groups (
+    survey_campaign_group_id  bigserial PRIMARY KEY,
+    name                      varchar(120) NOT NULL,
+    created_by_user_id        bigint,
+    created_at                timestamptz NOT NULL DEFAULT now(),
+    updated_at                timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_survey_campaign_groups_name CHECK (btrim(name) <> ''),
+    CONSTRAINT fk_survey_campaign_groups_created_by FOREIGN KEY (created_by_user_id) REFERENCES users (user_id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_survey_campaign_groups_name_lower ON survey_campaign_groups (lower(name));
+
+CREATE TABLE survey_campaign_group_members (
+    survey_campaign_group_id  bigint NOT NULL,
+    survey_campaign_id        bigint NOT NULL,
+    added_at                  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (survey_campaign_group_id, survey_campaign_id),
+    CONSTRAINT fk_survey_campaign_group_members_group FOREIGN KEY (survey_campaign_group_id) REFERENCES survey_campaign_groups (survey_campaign_group_id) ON DELETE CASCADE,
+    CONSTRAINT fk_survey_campaign_group_members_campaign FOREIGN KEY (survey_campaign_id) REFERENCES survey_campaigns (survey_campaign_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_survey_campaign_group_members_campaign ON survey_campaign_group_members (survey_campaign_id);
+
 -- City -> lat/lng crosswalk backing the map radius/proximity search and the
 -- county rollups (#151). Non-sensitive public US Census reference data, seeded
 -- from the frontend crosswalk. Keys are normalized: city_norm = lower(trim(city)),

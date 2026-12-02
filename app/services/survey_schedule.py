@@ -1640,6 +1640,18 @@ async def start_new_cycle(
     if sched is None:
         return None
 
+    # api#714: save the ending cycle's numbers FIRST, in this same transaction,
+    # so the advance below cannot commit without them — the Progress counts are
+    # cycle-scoped and would otherwise be gone the moment the cycle moves.
+    from app.services import survey_campaign_history
+
+    await survey_campaign_history.freeze_current_cycle(
+        session,
+        sched,
+        reason=survey_campaign_history.FROZEN_NEW_CYCLE,
+        actor_user_id=actor_user_id,
+    )
+
     previous_cycle = sched.cycle_seq
     sched.cycle_seq = previous_cycle + 1
     sched.start_date = start_date
@@ -2207,6 +2219,17 @@ async def delete_schedule(
     previous_status = sched.status
     start_date = sched.start_date
     cycle_seq = getattr(sched, "cycle_seq", survey_email.FIRST_CYCLE)
+
+    # api#714: a deleted campaign's numbers are kept like an advanced one's —
+    # frozen in this transaction, before the schedule row goes.
+    from app.services import survey_campaign_history
+
+    await survey_campaign_history.freeze_current_cycle(
+        session,
+        sched,
+        reason=survey_campaign_history.FROZEN_DELETED,
+        actor_user_id=actor_user_id,
+    )
 
     # This campaign's own emails — the rows the retirement moves out of the way.
     # Scoped to the cycle, because an earlier cycle's rows were retired by

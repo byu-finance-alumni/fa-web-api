@@ -1,0 +1,557 @@
+"""Past survey campaigns + engineer campaign groups (api#714).
+
+Two things must hold, and both are tested here:
+
+1. STARTING A NEW CYCLE NEVER LOSES THE PREVIOUS CYCLE'S NUMBERS. The Progress
+   counts are cycle-scoped, so before this change the moment
+   ``start_new_cycle`` advanced ``cycle_seq`` the old campaign's sent / replied
+   figures were unreportable. The freeze runs inside the same transaction, so
+   these tests run the real service against a real (in-memory SQLite) schema
+   built from the models and check the frozen row afterwards — and that a
+   later reply does not move it.
+2. ONLY THE ENGINEER CAN USE THE GROUPING ENDPOINTS (and the label edit), while
+   the history read is open to the read-only progress capability.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import BigInteger, create_engine, select, text
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.api.dependencies.auth import get_current_db_user
+from app.core import rate_limit
+from app.core.database import Base, get_session
+from app.core.errors import ConflictError, NotFoundError
+from app.main import app
+from app.models.audit import AuditLog
+from app.models.survey_campaign import (
+    SurveyCampaign,
+    SurveyCampaignGroup,
+    SurveyCampaignGroupMember,
+)
+from app.models.survey_email_event import SurveyEmailEvent
+from app.models.survey_retirement import SurveyCampaignRetirement
+from app.models.survey_schedule import SurveySchedule, SurveySendLog
+from app.models.user import User
+from app.schemas.auth import UserContext
+from app.services import survey_campaign_history as history
+from app.services import survey_schedule
+
+_YEAR = 2023
+_START = datetime.date(2026, 10, 22)
+
+
+@compiles(BigInteger, "sqlite")
+def _bigint_is_integer_on_sqlite(type_, compiler, **kw) -> str:
+    return "INTEGER"
+
+
+class _Session:
+    """The async-session surface the services use, over a synchronous one."""
+
+    def __init__(self, session: Session):
+        self._s = session
+        self.audit: list[AuditLog] = []
+
+    async def execute(self, stmt):
+        return self._s.execute(stmt)
+
+    async def scalar(self, stmt):
+        return self._s.scalar(stmt)
+
+    async def get(self, model, pk):
+        return self._s.get(model, pk)
+
+    def add(self, obj):
+        # `audit_logs` is not in this schema; record and keep out of the flush.
+        if isinstance(obj, AuditLog):
+            self.audit.append(obj)
+        else:
+            self._s.add(obj)
+
+    async def delete(self, obj):
+        self._s.delete(obj)
+
+    async def flush(self):
+        self._s.flush()
+
+    async def commit(self):
+        self._s.commit()
+
+    async def rollback(self):
+        self._s.rollback()
+
+
+@pytest.fixture
+def world():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with engine.begin() as conn:
+        Base.metadata.create_all(
+            conn,
+            tables=[
+                # `get_schedule` resolves the creator's display name.
+                User.__table__,
+                SurveySchedule.__table__,
+                SurveySendLog.__table__,
+                SurveyCampaignRetirement.__table__,
+                SurveyEmailEvent.__table__,
+                SurveyCampaign.__table__,
+                SurveyCampaignGroup.__table__,
+                SurveyCampaignGroupMember.__table__,
+            ],
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE survey_responses ("
+                " survey_response_id INTEGER PRIMARY KEY,"
+                " alumni_id INTEGER NOT NULL,"
+                " graduation_year INTEGER,"
+                " payload TEXT NOT NULL DEFAULT '{}',"
+                " status VARCHAR(20) NOT NULL,"
+                " submitted_at TIMESTAMP NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE survey_reset_log ("
+                " survey_reset_id INTEGER PRIMARY KEY,"
+                " alumni_id INTEGER NOT NULL,"
+                " reset_seq INTEGER NOT NULL,"
+                " reset_at TIMESTAMP NOT NULL)"
+            )
+        )
+    with Session(engine) as s:
+        yield _World(s)
+
+
+class _World:
+    def __init__(self, s: Session):
+        self.s = s
+        self.session = _Session(s)
+        self._log = 0
+        self._resp = 0
+
+    def schedule(self, year=_YEAR, *, cycle=1, status="active", start=_START):
+        self.s.execute(
+            SurveySchedule.__table__.insert(),
+            [
+                {
+                    "survey_schedule_id": year * 10 + cycle,
+                    "graduation_year": year,
+                    "start_date": start,
+                    "status": status,
+                    "cycle_seq": cycle,
+                }
+            ],
+        )
+        self.s.commit()
+
+    def sent(self, alumni_id, *, year=_YEAR, cycle=1, stages=(0,), email_id=None):
+        for stage in stages:
+            self._log += 1
+            self.s.execute(
+                SurveySendLog.__table__.insert(),
+                [
+                    {
+                        "survey_send_log_id": self._log,
+                        "graduation_year": year,
+                        "alumni_id": alumni_id,
+                        "stage": stage,
+                        "cycle_seq": cycle,
+                        "reset_seq": 0,
+                        "sent_at": datetime.datetime(2026, 10, 22, 18, tzinfo=datetime.UTC),
+                        "resend_email_id": email_id if stage == 0 else None,
+                    }
+                ],
+            )
+        self.s.commit()
+
+    def replied(self, alumni_id, *, status="pending", year=_YEAR):
+        self._resp += 1
+        self.s.execute(
+            text(
+                "INSERT INTO survey_responses (survey_response_id, alumni_id,"
+                " graduation_year, status, submitted_at) VALUES (:i, :a, :y, :s, :t)"
+            ),
+            {
+                "i": self._resp,
+                "a": alumni_id,
+                "y": year,
+                "s": status,
+                "t": datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1),
+            },
+        )
+        self.s.commit()
+
+    def bounced(self, email_id, alumni_id):
+        self.s.execute(
+            SurveyEmailEvent.__table__.insert(),
+            [
+                {
+                    "survey_email_event_id": alumni_id,
+                    "resend_email_id": email_id,
+                    "alumni_id": alumni_id,
+                    "graduation_year": _YEAR,
+                    "event_type": "email.bounced",
+                    "bounce_type": "permanent",
+                    "svix_id": f"svix-{email_id}",
+                }
+            ],
+        )
+        self.s.commit()
+
+    def run(self, coro):
+        return asyncio.run(coro)
+
+    def history(self):
+        return self.run(history.list_history(self.session))
+
+    def new_cycle(self, start=datetime.date(2026, 12, 4), year=_YEAR):
+        return self.run(
+            survey_schedule.start_new_cycle(
+                self.session, graduation_year=year, start_date=start, actor_user_id=7
+            )
+        )
+
+
+def _seed_campaign(w: _World):
+    """4 emailed, 2 replied (one 'rejected' does not count), 1 bounced."""
+    w.schedule()
+    w.sent(1, email_id="e1")
+    w.sent(2, email_id="e2")
+    w.sent(3, email_id="e3")
+    w.sent(4, email_id="e4", stages=(0, 1))
+    w.replied(1, status="applied")
+    w.replied(2, status="confirmed")
+    w.replied(3, status="rejected")
+    w.bounced("e4", 4)
+
+
+# ------------------------------------------------------- live campaigns -----
+
+
+def test_a_live_campaign_is_listed_and_computed_on_the_fly(world):
+    _seed_campaign(world)
+    [item] = world.history()
+    assert item.live is True
+    assert item.graduation_year == _YEAR and item.cycle_seq == 1
+    assert item.label == "Class of 2023, Oct 2026 survey"
+    assert item.label_is_custom is False
+    assert (item.sent, item.filled_out, item.bounced) == (4, 2, 1)
+    assert item.opened is None  # not tracked — never a fake 0
+    assert item.response_rate == 50.0
+    assert item.status == "active"
+    assert item.end_date is None
+    # Nothing was stored for a live campaign: numbers stay NULL in the row.
+    row = world.s.scalars(select(SurveyCampaign)).one()
+    assert row.frozen_at is None and row.sent is None
+
+    # ...so a new reply shows up on the next read.
+    world.replied(4, status="pending")
+    [item] = world.history()
+    assert item.filled_out == 3
+
+
+def test_live_numbers_match_the_progress_table(world):
+    _seed_campaign(world)
+    [progress] = world.run(survey_schedule.list_schedules(world.session))
+    [item] = world.history()
+    assert item.sent == progress.recipients
+    assert item.filled_out == progress.replied
+
+
+def test_reading_twice_creates_one_row(world):
+    _seed_campaign(world)
+    world.history()
+    world.history()
+    assert len(world.s.scalars(select(SurveyCampaign)).all()) == 1
+
+
+# ------------------------------------------- the never-lose-numbers rule ----
+
+
+def test_starting_a_new_cycle_never_loses_the_previous_numbers(world):
+    _seed_campaign(world)
+    world.history()  # the live row exists, as after the migration backfill
+
+    world.new_cycle()
+
+    rows = world.history()
+    assert [(r.cycle_seq, r.live) for r in rows] == [(2, True), (1, False)]
+    new, old = rows
+    # The previous campaign, frozen with exactly what it had.
+    assert (old.sent, old.filled_out, old.bounced) == (4, 2, 1)
+    assert old.response_rate == 50.0
+    assert old.start_date == _START
+    assert old.end_date is not None
+    assert old.status == "active"
+    assert old.label == "Class of 2023, Oct 2026 survey"
+    # The new one starts empty and is labelled as a re-send.
+    assert (new.sent, new.filled_out) == (0, 0)
+    assert new.label == "Class of 2023, Dec 2026 re-send"
+
+    # Frozen means frozen: a later reply does not move the old campaign.
+    world.replied(4, status="applied")
+    old_again = [r for r in world.history() if r.cycle_seq == 1][0]
+    assert old_again.filled_out == 2
+
+
+def test_the_freeze_works_even_without_a_live_row(world):
+    # A campaign created after the migration and never read still gets saved.
+    _seed_campaign(world)
+    world.new_cycle()
+    frozen = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    assert frozen.frozen_reason == "new_cycle"
+    assert (frozen.sent, frozen.filled_out, frozen.bounced) == (4, 2, 1)
+    assert frozen.frozen_by_user_id == 7
+
+
+def test_two_advances_keep_both_past_campaigns(world):
+    _seed_campaign(world)
+    world.new_cycle()
+    world.sent(5, cycle=2)
+    world.sent(6, cycle=2)
+    world.new_cycle(start=datetime.date(2027, 3, 1))
+    rows = world.history()
+    assert [(r.cycle_seq, r.live, r.sent) for r in rows] == [
+        (3, True, 0),
+        (2, False, 2),
+        (1, False, 4),
+    ]
+
+
+def test_a_cycle_that_emailed_nobody_is_not_kept(world):
+    world.schedule(status="scheduled")
+    world.history()
+    world.new_cycle()
+    rows = world.history()
+    assert [(r.cycle_seq, r.live) for r in rows] == [(2, True)]
+
+
+def test_deleting_a_campaign_keeps_its_numbers(world):
+    _seed_campaign(world)
+    world.run(survey_schedule.delete_schedule(world.session, _YEAR, actor_user_id=7))
+    [item] = world.history()
+    assert item.live is False
+    assert (item.sent, item.filled_out) == (4, 2)
+    row = world.s.scalars(select(SurveyCampaign)).one()
+    assert row.frozen_reason == "deleted"
+
+
+def test_history_is_newest_year_then_newest_cycle_first(world):
+    world.schedule(2021)
+    world.schedule(2024)
+    world.schedule(2022, cycle=3)
+    assert [(r.graduation_year, r.cycle_seq) for r in world.history()] == [
+        (2024, 1),
+        (2022, 3),
+        (2021, 1),
+    ]
+
+
+def test_no_per_person_data_leaves_the_history():
+    fields = set(history.SurveyCampaignHistoryItem.model_fields)
+    for banned in ("alumni_id", "email", "name", "alumni", "sent_to"):
+        assert not any(banned in f for f in fields), banned
+
+
+# ---------------------------------------------------------------- labels ----
+
+
+def test_label_edit_and_reset(world):
+    _seed_campaign(world)
+    [item] = world.history()
+    cid = item.survey_campaign_id
+    out = world.run(
+        history.set_label(world.session, cid, "Fall 2026 class survey", actor_user_id=7)
+    )
+    assert out.label == "Fall 2026 class survey" and out.label_is_custom
+    # The custom label survives the freeze.
+    world.new_cycle()
+    old = [r for r in world.history() if r.cycle_seq == 1][0]
+    assert old.label == "Fall 2026 class survey" and old.label_is_custom
+    back = world.run(history.set_label(world.session, cid, None, actor_user_id=7))
+    assert back.label == "Class of 2023, Oct 2026 survey" and not back.label_is_custom
+    assert any(a.action_type == "survey_campaign_label" for a in world.session.audit)
+
+
+def test_label_on_a_missing_campaign_is_404(world):
+    with pytest.raises(NotFoundError):
+        world.run(history.set_label(world.session, 999, "x", actor_user_id=7))
+
+
+# ---------------------------------------------------------------- groups ----
+
+
+def test_groups_create_add_totals_remove_rename_delete(world):
+    _seed_campaign(world)
+    world.schedule(2024)
+    world.sent(10, year=2024)
+    world.sent(11, year=2024)
+    world.replied(10, year=2024)
+    ids = {r.graduation_year: r.survey_campaign_id for r in world.history()}
+
+    g = world.run(history.create_group(world.session, "Dec 2026 re-sends", actor_user_id=7))
+    gid = g.survey_campaign_group_id
+    assert g.campaigns == [] and g.totals.sent == 0 and g.totals.response_rate is None
+
+    world.run(history.add_to_group(world.session, gid, ids[2023], actor_user_id=7))
+    g = world.run(history.add_to_group(world.session, gid, ids[2024], actor_user_id=7))
+    # Adding twice is a no-op.
+    g = world.run(history.add_to_group(world.session, gid, ids[2024], actor_user_id=7))
+    assert len(g.campaigns) == 2
+    # Totals are sums, and the rate is recomputed from them (3/6), not averaged
+    # from 50% and 50%... which here happen to agree, so check the counts too.
+    assert (g.totals.sent, g.totals.filled_out, g.totals.bounced) == (6, 3, 1)
+    assert g.totals.response_rate == 50.0
+    assert g.totals.opened is None
+
+    g = world.run(history.remove_from_group(world.session, gid, ids[2023], actor_user_id=7))
+    assert [c.graduation_year for c in g.campaigns] == [2024]
+    assert g.totals.response_rate == 50.0
+
+    g = world.run(history.rename_group(world.session, gid, "Spring", actor_user_id=7))
+    assert g.name == "Spring"
+
+    world.run(history.delete_group(world.session, gid, actor_user_id=7))
+    assert world.run(history.list_groups(world.session)) == []
+    # Deleting a group never deletes the campaigns.
+    assert len(world.history()) == 2
+    actions = [a.action_type for a in world.session.audit]
+    for a in (
+        "survey_campaign_group_create",
+        "survey_campaign_group_add",
+        "survey_campaign_group_remove",
+        "survey_campaign_group_rename",
+        "survey_campaign_group_delete",
+    ):
+        assert a in actions
+
+
+def test_group_names_are_unique_case_insensitively(world):
+    world.run(history.create_group(world.session, "Trend A", actor_user_id=7))
+    with pytest.raises(ConflictError):
+        world.run(history.create_group(world.session, "trend a", actor_user_id=7))
+    g = world.run(history.create_group(world.session, "Trend B", actor_user_id=7))
+    with pytest.raises(ConflictError):
+        world.run(
+            history.rename_group(
+                world.session, g.survey_campaign_group_id, "TREND A", actor_user_id=7
+            )
+        )
+
+
+def test_a_grouped_campaign_survives_its_freeze(world):
+    _seed_campaign(world)
+    [item] = world.history()
+    g = world.run(history.create_group(world.session, "G", actor_user_id=7))
+    world.run(
+        history.add_to_group(
+            world.session, g.survey_campaign_group_id, item.survey_campaign_id, actor_user_id=7
+        )
+    )
+    world.new_cycle()
+    [g] = world.run(history.list_groups(world.session))
+    [member] = g.campaigns
+    assert member.live is False and member.sent == 4
+
+
+def test_adding_a_missing_campaign_or_to_a_missing_group_is_404(world):
+    g = world.run(history.create_group(world.session, "G", actor_user_id=7))
+    with pytest.raises(NotFoundError):
+        world.run(
+            history.add_to_group(world.session, g.survey_campaign_group_id, 999, actor_user_id=7)
+        )
+    with pytest.raises(NotFoundError):
+        world.run(history.add_to_group(world.session, 999, 1, actor_user_id=7))
+
+
+# ------------------------------------------------------------- authz --------
+
+_ENGINEER_ROUTES = [
+    ("get", "/survey/campaign-groups", {}),
+    ("post", "/survey/campaign-groups", {"json": {"name": "x"}}),
+    ("patch", "/survey/campaign-groups/1", {"json": {"name": "x"}}),
+    ("delete", "/survey/campaign-groups/1", {}),
+    ("post", "/survey/campaign-groups/1/campaigns", {"json": {"survey_campaign_id": 1}}),
+    ("delete", "/survey/campaign-groups/1/campaigns/1", {}),
+    ("patch", "/survey/campaign-history/1", {"json": {"label": "x"}}),
+]
+_ENGINEER_IDS = [f"{m}:{p}" for m, p, _ in _ENGINEER_ROUTES]
+
+
+def _ctx(role: str) -> UserContext:
+    return UserContext(
+        user_id=1,
+        auth_user_id=uuid.UUID("11111111-1111-1111-1111-111111111111"),
+        roles=[role],
+    )
+
+
+async def _no_db_session():
+    yield None
+
+
+@pytest.fixture
+def client():
+    app.dependency_overrides[get_session] = _no_db_session
+    rate_limit.reset()
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    app.dependency_overrides.clear()
+    rate_limit.reset()
+
+
+@pytest.mark.parametrize("role", ["super_admin", "full_access", "student", "view_only"])
+@pytest.mark.parametrize(("method", "path", "kw"), _ENGINEER_ROUTES, ids=_ENGINEER_IDS)
+def test_grouping_and_renaming_are_engineer_only(client, role, method, path, kw):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
+    assert getattr(client, method)(path, **kw).status_code == 403
+
+
+@pytest.mark.parametrize(("method", "path", "kw"), _ENGINEER_ROUTES, ids=_ENGINEER_IDS)
+def test_the_engineer_gets_past_the_guard(client, method, path, kw):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx("engineer")
+    # No database behind it, so the handler fails — anything but 401/403 proves
+    # the guard admitted the engineer.
+    assert getattr(client, method)(path, **kw).status_code not in (401, 403)
+
+
+def test_grouping_needs_a_login(client):
+    assert client.get("/survey/campaign-groups").status_code in (401, 403)
+
+
+@pytest.mark.parametrize("role", ["student", "full_access", "super_admin", "engineer"])
+def test_history_read_is_open_to_progress_viewers(client, role):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
+    assert client.get("/survey/campaign-history").status_code not in (401, 403)
+
+
+def test_history_read_is_closed_to_view_only(client):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx("view_only")
+    assert client.get("/survey/campaign-history").status_code == 403
+
+
+def test_the_new_tables_are_in_the_rls_lockdown_sweep():
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    rls = (repo / "database" / "rls_lockdown.sql").read_text(encoding="utf-8")
+    mig = (repo / "database" / "migrations" / "2026-12-02_survey_campaign_history.sql").read_text(
+        encoding="utf-8"
+    )
+    for t in ("survey_campaigns", "survey_campaign_groups", "survey_campaign_group_members"):
+        assert f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;" in rls
+        assert f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;" in mig

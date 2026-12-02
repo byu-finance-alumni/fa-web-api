@@ -37,7 +37,7 @@ WHY THE SURVEY BUDGET COUNTS THESE
 --------------------------------------------------------------------------------
 The digest and the survey share ONE Resend account, and Resend's daily quota is
 a UTC calendar day. 6pm Mountain is 00:00 UTC in summer and 01:00 UTC in winter,
-so every digest spends from the NEXT UTC day -- the day whose noon (18:00 UTC)
+so every digest spends from the NEXT UTC day -- the day whose 1pm MST (20:00 UTC)
 survey run would otherwise plan its full ``daily_limit`` and meet a 429 on its
 last emails.
 
@@ -47,7 +47,7 @@ where a reserve is only right on average:
   * it counts what was ACTUALLY sent. Most days no link arrives and no digest
     goes out; a reserve would take those emails away from the survey anyway;
   * a digest always goes out BEFORE that day's survey run (00:00-01:59 UTC vs
-    18:00 UTC), so by the time the survey reads its allowance the digest's rows
+    20:00 UTC), so by the time the survey reads its allowance the digest's rows
     are already in it -- nothing needs predicting;
   * it covers the MONTHLY limit too, which a daily reserve does not;
   * it flows through ``get_send_usage``, so the cron's pacing, the gate inside

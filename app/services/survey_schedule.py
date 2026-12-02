@@ -1292,12 +1292,13 @@ def _to_item(
 # "Which email goes out next, and when?" (#562) — answered for the console from
 # the same rules the cron sends by, so the two cannot disagree.
 
-# The daily survey cron (`vercel.json`: "0 18 * * 0,2-6"). Vercel Hobby fires a
+# The daily survey cron (`vercel.json`: "0 20 * * 0,2-6" = 1pm MST / 2pm MDT;
+# moved from 18:00 UTC at Jake's request 2026-12-02). Vercel Hobby fires a
 # cron at any minute inside its hour, so only the DATE of the next run is promised.
 # It does NOT run on Mondays (#611, Jake 2026-10-14): whatever is due on a Monday
 # goes out on Tuesday instead. Nothing is lost — the cron sends whatever is still
 # owed, and a campaign only completes once every stage has drained.
-_CRON_HOUR_UTC = 18
+_CRON_HOUR_UTC = 20
 _CRON_SKIPPED_WEEKDAY = 0  # date.weekday(): Monday
 
 
@@ -1313,9 +1314,9 @@ def _next_cron_date(
 ) -> datetime.date:
     """The date of the next daily cron run that has not happened yet.
 
-    Before 18:00 UTC that is today; from 19:00 it is tomorrow. Inside the 18:00
+    Before 20:00 UTC that is today; from 21:00 it is tomorrow. Inside the 20:00
     hour the cron may or may not have fired — a ``last_run_at`` stamped since
-    18:00 today says it has. Mondays are skipped (:data:`_CRON_SKIPPED_WEEKDAY`)."""
+    20:00 today says it has. Mondays are skipped (:data:`_CRON_SKIPPED_WEEKDAY`)."""
     today = now.date()
     tomorrow = _skip_cron_rest_day(today + datetime.timedelta(days=1))
     if today.weekday() == _CRON_SKIPPED_WEEKDAY:
@@ -1638,6 +1639,18 @@ async def start_new_cycle(
     ).scalar_one_or_none()
     if sched is None:
         return None
+
+    # api#714: save the ending cycle's numbers FIRST, in this same transaction,
+    # so the advance below cannot commit without them — the Progress counts are
+    # cycle-scoped and would otherwise be gone the moment the cycle moves.
+    from app.services import survey_campaign_history
+
+    await survey_campaign_history.freeze_current_cycle(
+        session,
+        sched,
+        reason=survey_campaign_history.FROZEN_NEW_CYCLE,
+        actor_user_id=actor_user_id,
+    )
 
     previous_cycle = sched.cycle_seq
     sched.cycle_seq = previous_cycle + 1
@@ -2206,6 +2219,17 @@ async def delete_schedule(
     previous_status = sched.status
     start_date = sched.start_date
     cycle_seq = getattr(sched, "cycle_seq", survey_email.FIRST_CYCLE)
+
+    # api#714: a deleted campaign's numbers are kept like an advanced one's —
+    # frozen in this transaction, before the schedule row goes.
+    from app.services import survey_campaign_history
+
+    await survey_campaign_history.freeze_current_cycle(
+        session,
+        sched,
+        reason=survey_campaign_history.FROZEN_DELETED,
+        actor_user_id=actor_user_id,
+    )
 
     # This campaign's own emails — the rows the retirement moves out of the way.
     # Scoped to the cycle, because an earlier cycle's rows were retired by

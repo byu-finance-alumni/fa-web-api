@@ -48,6 +48,8 @@ from app.models.alumni import Alumni
 from app.models.audit import AuditLog
 from app.models.contact import AlumniContactInfo
 from app.models.employment import CurrentEmployment
+from app.models.survey_campaign import SurveyCampaign
+from app.models.survey_email_event import SurveyEmailEvent
 from app.models.survey_retirement import SurveyCampaignRetirement
 from app.models.survey_schedule import SurveySchedule, SurveySendLog
 from app.models.survey_send_config import SurveySendConfig
@@ -143,6 +145,9 @@ def _ddl(conn):
             # From the model, so the REAL unique constraint is in force and the
             # claim can be silently refused here exactly as it would be in prod.
             SurveySendLog.__table__,
+            # api#714: delete / new-cycle freeze the campaign's numbers first.
+            SurveyEmailEvent.__table__,
+            SurveyCampaign.__table__,
             SurveyCampaignRetirement.__table__,
             SurveySendConfig.__table__,
         ],

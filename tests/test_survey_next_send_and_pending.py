@@ -276,11 +276,12 @@ def test_a_year_with_nothing_to_review_is_absent_not_zero(world):
 @pytest.mark.parametrize(
     "hour,minute,last_run_hour,expected_offset",
     [
-        (9, 0, None, 0),  # morning: today's 18:00 run is still to come
-        (18, 30, None, 0),  # inside the cron hour, not fired yet
-        (18, 30, 10, 0),  # a run stamped this morning is not today's cron
-        (18, 30, 18, 1),  # inside the hour and it HAS fired
-        (19, 0, None, 1),  # past the cron hour
+        (9, 0, None, 0),  # morning: today's 20:00 run is still to come
+        (18, 30, None, 0),  # the old 18:00 slot: today's run is still to come
+        (20, 30, None, 0),  # inside the cron hour, not fired yet
+        (20, 30, 10, 0),  # a run stamped this morning is not today's cron
+        (20, 30, 20, 1),  # inside the hour and it HAS fired
+        (21, 0, None, 1),  # past the cron hour
         (23, 59, None, 1),
     ],
 )
@@ -296,9 +297,9 @@ def test_next_cron_date(hour, minute, last_run_hour, expected_offset):
 @pytest.mark.parametrize(
     "now_day,hour,expected_day",
     [
-        (4, 19, 6),  # Sunday evening: Monday is skipped, next run is Tuesday
+        (4, 21, 6),  # Sunday evening: Monday is skipped, next run is Tuesday
         (5, 9, 6),  # Monday morning: no run today
-        (5, 19, 6),  # Monday evening
+        (5, 21, 6),  # Monday evening
         (6, 9, 6),  # Tuesday morning runs as normal
     ],
 )
@@ -329,7 +330,7 @@ def test_initial_window_sends_the_initial_at_the_next_run(world, clock):
     world.cohort()
     clock(2, hour=9)
     assert _next(world, _sched()) == (0, _day(2), 2)
-    clock(2, hour=20)
+    clock(2, hour=21)
     assert _next(world, _sched()) == (0, _day(3), 2)
 
 
@@ -343,7 +344,7 @@ def test_initial_drained_next_is_the_1_week_reminder_on_day_7(world, clock):
     clock(7, hour=9)
     assert _next(world, _sched()) == (1, _day(7), 2)
     # Day 6 after the cron hour: the next run is day 7, which is the window.
-    clock(6, hour=20)
+    clock(6, hour=21)
     assert _next(world, _sched()) == (1, _day(7), 2)
 
 

@@ -1331,6 +1331,15 @@ CREATE TABLE survey_campaigns (
     opened              integer,
     filled_out          integer,
     bounced             integer,
+    -- The rest of the Progress row, frozen with it (2026-12-02_survey_campaign_progress_columns.sql).
+    -- NULL on campaigns frozen before that migration.
+    confirmed           integer,
+    no_reply_yet        integer,
+    awaiting_review     integer,
+    applied             integer,
+    rejected            integer,
+    needs_follow_up     integer,
+    median_fill_seconds double precision,
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT uq_survey_campaigns_year_cycle UNIQUE (graduation_year, cycle_seq),
@@ -1338,6 +1347,7 @@ CREATE TABLE survey_campaigns (
     CONSTRAINT ck_survey_campaigns_frozen_reason CHECK (frozen_reason IS NULL OR frozen_reason IN ('new_cycle', 'deleted')),
     CONSTRAINT ck_survey_campaigns_frozen_numbers CHECK (frozen_at IS NULL OR (sent IS NOT NULL AND filled_out IS NOT NULL AND bounced IS NOT NULL)),
     CONSTRAINT ck_survey_campaigns_counts CHECK ((sent IS NULL OR sent >= 0) AND (opened IS NULL OR opened >= 0) AND (filled_out IS NULL OR filled_out >= 0) AND (bounced IS NULL OR bounced >= 0)),
+    CONSTRAINT ck_survey_campaigns_progress_counts CHECK ((confirmed IS NULL OR confirmed >= 0) AND (no_reply_yet IS NULL OR no_reply_yet >= 0) AND (awaiting_review IS NULL OR awaiting_review >= 0) AND (applied IS NULL OR applied >= 0) AND (rejected IS NULL OR rejected >= 0) AND (needs_follow_up IS NULL OR needs_follow_up >= 0) AND (median_fill_seconds IS NULL OR median_fill_seconds >= 0)),
     CONSTRAINT fk_survey_campaigns_frozen_by FOREIGN KEY (frozen_by_user_id) REFERENCES users (user_id) ON DELETE SET NULL
 );
 

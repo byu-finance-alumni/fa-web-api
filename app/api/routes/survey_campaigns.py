@@ -7,6 +7,9 @@
 * ``GET /survey/campaign-groups/progress`` — every group as a copy of the
   Campaign Progress table (the Survey tab's group boxes). Same progress gate,
   students included; numbers only, names nobody.
+* ``GET /survey/campaign-rounds/progress`` — previous campaigns "pushed down"
+  under the Progress table, one box per round (campaigns whose cycle ended the
+  same day). Same progress gate, students included; numbers only.
 * Everything that WRITES — renaming a campaign, and every other group route —
   is engineer-only (``RequireEngineer``), enforced here, not in the UI. The
   engineer console's own group list (``GET /survey/campaign-groups``) stays
@@ -32,6 +35,7 @@ from app.schemas.survey_campaign import (
     SurveyCampaignGroupProgress,
     SurveyCampaignHistoryItem,
     SurveyCampaignLabelUpdate,
+    SurveyCampaignRoundProgress,
 )
 from app.services import survey_campaign_history
 
@@ -82,6 +86,18 @@ async def list_campaign_group_progress(
     students included). Live campaigns are computed with the Progress table's
     own code; past ones are as saved when their cycle ended."""
     return await survey_campaign_history.list_group_progress(session)
+
+
+@router.get("/campaign-rounds/progress", response_model=list[SurveyCampaignRoundProgress])
+async def list_campaign_round_progress(
+    user: RequireSurveysProgress, session: SessionDep
+) -> list[SurveyCampaignRoundProgress]:
+    """Previous campaigns, one round per day a cycle ended (newest first), each
+    as a Campaign Progress table: one row per year plus an "All years" total
+    (read-only; progress viewers, students included). Rows are as saved when
+    their cycle ended; columns a pre-full-freeze row lacked are filled in once,
+    as of that freeze, by the Progress table's own code."""
+    return await survey_campaign_history.list_round_progress(session)
 
 
 @router.post("/campaign-groups", response_model=SurveyCampaignGroupItem, status_code=201)

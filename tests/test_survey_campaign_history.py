@@ -178,7 +178,7 @@ class _World:
             )
         self.s.commit()
 
-    def replied(self, alumni_id, *, status="pending", year=_YEAR):
+    def replied(self, alumni_id, *, status="pending", year=_YEAR, at=None):
         self._resp += 1
         self.s.execute(
             text(
@@ -190,7 +190,7 @@ class _World:
                 "a": alumni_id,
                 "y": year,
                 "s": status,
-                "t": datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1),
+                "t": at or datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1),
             },
         )
         self.s.commit()
@@ -506,7 +506,7 @@ def test_a_new_cycle_freeze_stores_the_full_progress_row(world, monkeypatch):
     _seed_full_campaign(world)
     # SQLite cannot compute the median; stand one in for BOTH the table and the
     # freeze (they read the same aggregate), so the stored median is checked too.
-    async def _medians(_session):
+    async def _medians(*_args):
         return {_YEAR: 321.5}
 
     monkeypatch.setattr(survey_schedule, "_median_fill_times", _medians)
@@ -594,7 +594,7 @@ def test_group_progress_live_rows_equal_the_progress_table(world):
     assert box.totals.confirmed == sum(t.confirmed for t in table.values())
 
 
-def test_group_progress_frozen_rows_read_as_saved_and_old_freezes_show_dashes(world):
+def test_group_progress_frozen_rows_read_as_saved_and_old_freezes_are_filled(world):
     _seed_full_campaign(world)
     world.schedule(2024)
     world.sent(10, year=2024)
@@ -614,13 +614,11 @@ def test_group_progress_frozen_rows_read_as_saved_and_old_freezes_show_dashes(wo
     full, legacy = by_year[2023], by_year[2024]
     assert full.live is False and full.non_responders is not None
     assert full.recipients == 6 and full.confirmed == 1
+    # Saved figures win; the missing columns are backfilled as of the freeze.
     assert (legacy.recipients, legacy.replied) == (9, 3)
-    for f in ("confirmed", "no_reply_yet", "awaiting_review", "applied", "rejected",
-              "non_responders", "median_fill_seconds"):
-        assert getattr(legacy, f) is None, f
-    # A total over a column one campaign lacks is unknown, not a partial sum.
+    assert (legacy.confirmed, legacy.no_reply_yet, legacy.non_responders) == (0, 6, 0)
     assert box.totals.recipients == 15 and box.totals.replied == full.replied + 3
-    assert box.totals.confirmed is None and box.totals.non_responders is None
+    assert box.totals.confirmed == full.confirmed
 
     # Frozen means frozen here too.
     world.replied(5, status="applied")
@@ -644,6 +642,161 @@ def test_no_per_person_data_leaves_the_group_progress():
     for model in (sc.SurveyCampaignProgressRow, sc.SurveyCampaignGroupProgress):
         for banned in ("alumni_id", "email", "name_", "alumni", "sent_to", "first_name"):
             assert not any(banned in f for f in model.model_fields), banned
+
+
+# ------------------------- previous rounds "pushed down" + the backfill ----
+
+_FULL_COLUMNS = (
+    "confirmed",
+    "no_reply_yet",
+    "awaiting_review",
+    "applied",
+    "rejected",
+    "needs_follow_up",
+    "median_fill_seconds",
+)
+
+
+def _strip_to_old_freeze(w: _World, campaign: SurveyCampaign) -> None:
+    """Make a frozen row look like a prod freeze from before the full row was
+    saved: sent / filled_out / bounced only."""
+    for col in _FULL_COLUMNS:
+        setattr(campaign, col, None)
+    w.s.commit()
+
+
+def _rounds(w: _World):
+    return w.run(history.list_round_progress(w.session))
+
+
+def test_an_old_three_column_freeze_is_filled_with_what_the_table_showed(world, monkeypatch):
+    _seed_full_campaign(world)
+
+    async def _medians(_session, cycles=None, as_of=None):
+        return {_YEAR: 321.5}
+
+    monkeypatch.setattr(survey_schedule, "_median_fill_times", _medians)
+    # What the Progress table showed just before the new cycle started.
+    [before] = world.run(survey_schedule.list_schedules(world.session))
+    assert before.non_responders >= 1 and before.awaiting_review >= 1
+
+    world.new_cycle()
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    _strip_to_old_freeze(world, row)
+    saved = (row.sent, row.filled_out, row.bounced)
+
+    # Things that happen AFTER the freeze must not leak into the old campaign:
+    # a late reply, a reset that would supersede an old reply, and the new
+    # cycle's own sends.
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
+    world.replied(5, status="applied", at=later)
+    world.s.execute(
+        text(
+            "INSERT INTO survey_reset_log (survey_reset_id, alumni_id, reset_seq, reset_at)"
+            " VALUES (1, 1, 1, :t)"
+        ),
+        {"t": later},
+    )
+    world.s.commit()
+    world.sent(7, cycle=2)
+
+    [rnd] = _rounds(world)
+    [r] = rnd.rows
+    assert r.cycle_seq == 1 and r.live is False
+    assert r.recipients == before.recipients and r.replied == before.replied
+    assert r.confirmed == before.confirmed
+    assert r.awaiting_review == before.awaiting_review
+    assert r.applied == before.applied
+    assert r.rejected == before.rejected
+    assert r.non_responders == before.non_responders
+    assert r.no_reply_yet == max(0, before.recipients - before.replied)
+    assert r.median_fill_seconds == before.median_fill_seconds == 321.5
+
+    # Stored, and the three saved columns untouched.
+    world.s.expire_all()
+    row = world.s.get(SurveyCampaign, row.survey_campaign_id)
+    assert (row.sent, row.filled_out, row.bounced) == saved
+    assert row.needs_follow_up == before.non_responders
+    for col in _FULL_COLUMNS:
+        assert getattr(row, col) is not None, col
+
+    # At most once: a filled row is never recomputed.
+    async def _boom(*_a, **_k):
+        raise AssertionError("recomputed a filled row")
+
+    monkeypatch.setattr(survey_schedule, "cycle_progress", _boom)
+    [again] = _rounds(world)
+    assert again.rows[0].confirmed == before.confirmed
+
+
+def test_the_backfill_keeps_saved_figures_that_disagree(world):
+    _seed_full_campaign(world)
+    world.new_cycle()
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    _strip_to_old_freeze(world, row)
+    row.sent, row.filled_out, row.bounced = 99, 50, 3
+    world.s.commit()
+
+    [rnd] = _rounds(world)
+    [r] = rnd.rows
+    assert (r.recipients, r.replied) == (99, 50)  # saved wins
+    assert r.no_reply_yet == 49  # consistent with the saved figures
+    assert r.confirmed == 1  # the rest recomputed
+    world.s.expire_all()
+    assert world.s.get(SurveyCampaign, row.survey_campaign_id).bounced == 3
+
+
+def test_a_failing_backfill_does_not_break_the_read(world, monkeypatch):
+    _seed_full_campaign(world)
+    world.new_cycle()
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    _strip_to_old_freeze(world, row)
+
+    async def _boom(*_a, **_k):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(survey_schedule, "cycle_progress", _boom)
+    [rnd] = _rounds(world)
+    assert rnd.rows[0].recipients == 6 and rnd.rows[0].confirmed is None
+
+
+def test_rounds_group_by_end_day_newest_first_with_totals(world):
+    assert _rounds(world) == []  # nothing ended yet: no box at all
+    _seed_full_campaign(world)
+    world.schedule(2024)
+    world.sent(10, year=2024)
+    world.sent(11, year=2024)
+    world.replied(10, year=2024, status="confirmed")
+    world.schedule(2025)
+    world.sent(20, year=2025)
+    assert _rounds(world) == []  # live campaigns are not rounds
+
+    world.new_cycle(year=2023)
+    world.new_cycle(year=2024)
+    world.new_cycle(year=2025)
+    # Pretend 2025's earlier campaign ended on an earlier day.
+    old = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.graduation_year == 2025)
+                          .where(SurveyCampaign.frozen_at.is_not(None))).one()
+    old.end_date = datetime.date(2026, 6, 1)
+    world.s.commit()
+
+    rounds = _rounds(world)
+    assert [r.ended_on for r in rounds][1] == datetime.date(2026, 6, 1)
+    newest, oldest = rounds
+    assert newest.ended_on > oldest.ended_on
+    assert [r.graduation_year for r in newest.rows] == [2024, 2023]
+    assert [r.graduation_year for r in oldest.rows] == [2025]
+    assert newest.totals.recipients == 6 + 2
+    assert newest.totals.replied == sum(r.replied for r in newest.rows)
+    assert newest.totals.confirmed == sum(r.confirmed for r in newest.rows)
+    assert newest.totals.non_responders == sum(r.non_responders for r in newest.rows)
+
+
+def test_no_per_person_data_leaves_the_rounds():
+    from app.schemas import survey_campaign as sc
+
+    for banned in ("alumni_id", "email", "name", "alumni", "sent_to", "first_name"):
+        assert not any(banned in f for f in sc.SurveyCampaignRoundProgress.model_fields), banned
 
 
 # ------------------------------------------------------------- authz --------
@@ -711,6 +864,18 @@ def test_history_read_is_open_to_progress_viewers(client, role):
 def test_group_progress_read_is_open_to_progress_viewers(client, role):
     app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
     assert client.get("/survey/campaign-groups/progress").status_code not in (401, 403)
+
+
+@pytest.mark.parametrize("role", ["student", "full_access", "super_admin", "engineer"])
+def test_round_progress_read_is_open_to_progress_viewers(client, role):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
+    assert client.get("/survey/campaign-rounds/progress").status_code not in (401, 403)
+
+
+def test_round_progress_read_is_closed_to_view_only_and_needs_a_login(client):
+    assert client.get("/survey/campaign-rounds/progress").status_code in (401, 403)
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx("view_only")
+    assert client.get("/survey/campaign-rounds/progress").status_code == 403
 
 
 def test_group_progress_read_is_closed_to_view_only(client):

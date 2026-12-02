@@ -88,3 +88,64 @@ class SurveyCampaignGroupItem(BaseModel):
     created_at: datetime.datetime | None = None
     campaigns: list[SurveyCampaignHistoryItem]
     totals: SurveyCampaignGroupTotals
+
+
+# ------------------------------------------- group boxes on the Survey tab ----
+#
+# ``GET /survey/campaign-groups/progress``: every group as a copy of the
+# Campaign Progress table. Field names match ``SurveyScheduleItem`` where the
+# column is the same, so the UI maps both through one set of rules.
+
+
+class SurveyCampaignProgressRow(BaseModel):
+    """One campaign in a group, as a Campaign Progress row.
+
+    LIVE rows are computed on this read with the Progress table's own code.
+    FROZEN rows were saved when the cycle ended. ``None`` means "not known"
+    (rendered as a dash): campaigns frozen before the full row was saved have
+    only ``recipients`` and ``replied``."""
+
+    survey_campaign_id: int
+    graduation_year: int
+    cycle_seq: int
+    label: str
+    live: bool
+    status: str | None = None
+    start_date: datetime.date | None = None
+    end_date: datetime.date | None = None
+    # "Emailed" and "Replied" — always known.
+    recipients: int
+    replied: int
+    # "Looks good", "No reply yet", "To review", "Applied", "Rejected",
+    # "Needs follow-up", "Median time to complete".
+    confirmed: int | None = None
+    no_reply_yet: int | None = None
+    awaiting_review: int | None = None
+    applied: int | None = None
+    rejected: int | None = None
+    non_responders: int | None = None
+    median_fill_seconds: float | None = None
+
+
+class SurveyCampaignProgressTotals(BaseModel):
+    """The "All years" row: each column summed down the group, exactly as the
+    Progress table totals. ``None`` when any campaign in the group lacks that
+    column, so a total never silently leaves a campaign out. No median: a
+    median of medians is true of no population (the table shows a dash)."""
+
+    recipients: int
+    replied: int
+    confirmed: int | None = None
+    no_reply_yet: int | None = None
+    awaiting_review: int | None = None
+    applied: int | None = None
+    rejected: int | None = None
+    non_responders: int | None = None
+
+
+class SurveyCampaignGroupProgress(BaseModel):
+    survey_campaign_group_id: int
+    name: str
+    created_at: datetime.datetime | None = None
+    rows: list[SurveyCampaignProgressRow]
+    totals: SurveyCampaignProgressTotals

@@ -478,6 +478,174 @@ def test_adding_a_missing_campaign_or_to_a_missing_group_is_404(world):
         world.run(history.add_to_group(world.session, 999, 1, actor_user_id=7))
 
 
+# --------------------------------------- full Progress row in the freeze ----
+
+
+def _seed_full_campaign(w: _World):
+    """_seed_campaign plus someone who had all three emails and never replied,
+    so "Needs follow-up" is non-zero, and a pending reply for "To review"."""
+    _seed_campaign(w)
+    w.sent(5, stages=(0, 1, 2))
+    w.sent(6)
+    w.replied(6, status="pending")
+
+
+_PROGRESS_FIELDS = (
+    "recipients",
+    "replied",
+    "confirmed",
+    "awaiting_review",
+    "applied",
+    "rejected",
+    "non_responders",
+    "median_fill_seconds",
+)
+
+
+def test_a_new_cycle_freeze_stores_the_full_progress_row(world, monkeypatch):
+    _seed_full_campaign(world)
+    # SQLite cannot compute the median; stand one in for BOTH the table and the
+    # freeze (they read the same aggregate), so the stored median is checked too.
+    async def _medians(_session):
+        return {_YEAR: 321.5}
+
+    monkeypatch.setattr(survey_schedule, "_median_fill_times", _medians)
+
+    # What the Progress table shows just before the cycle ends.
+    [before] = world.run(survey_schedule.list_schedules(world.session))
+    assert before.non_responders >= 1 and before.awaiting_review >= 1  # non-trivial
+
+    world.new_cycle()
+
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    assert row.frozen_at is not None
+    assert row.sent == before.recipients
+    assert row.filled_out == before.replied
+    assert row.confirmed == before.confirmed
+    assert row.awaiting_review == before.awaiting_review
+    assert row.applied == before.applied
+    assert row.rejected == before.rejected
+    assert row.needs_follow_up == before.non_responders
+    assert row.no_reply_yet == max(0, before.recipients - before.replied)
+    assert row.median_fill_seconds == before.median_fill_seconds == 321.5
+    assert row.final_status == before.status
+    # Every new column was written — none left NULL.
+    for col in (
+        "confirmed",
+        "no_reply_yet",
+        "awaiting_review",
+        "applied",
+        "rejected",
+        "needs_follow_up",
+        "median_fill_seconds",
+    ):
+        assert getattr(row, col) is not None, col
+
+
+def test_a_delete_freeze_stores_the_full_progress_row(world):
+    _seed_full_campaign(world)
+    [before] = world.run(survey_schedule.list_schedules(world.session))
+    world.run(survey_schedule.delete_schedule(world.session, _YEAR, actor_user_id=7))
+    row = world.s.scalars(select(SurveyCampaign)).one()
+    assert (row.sent, row.filled_out, row.confirmed, row.needs_follow_up) == (
+        before.recipients,
+        before.replied,
+        before.confirmed,
+        before.non_responders,
+    )
+
+
+# ------------------------------------------ group boxes (Survey tab read) ----
+
+
+def _group_with(w: _World, name: str, *campaign_ids: int) -> int:
+    g = w.run(history.create_group(w.session, name, actor_user_id=7))
+    for cid in campaign_ids:
+        w.run(history.add_to_group(w.session, g.survey_campaign_group_id, cid, actor_user_id=7))
+    return g.survey_campaign_group_id
+
+
+def test_group_progress_live_rows_equal_the_progress_table(world):
+    _seed_full_campaign(world)
+    world.schedule(2024)
+    world.sent(10, year=2024)
+    world.sent(11, year=2024)
+    world.replied(10, year=2024, status="confirmed")
+    ids = {r.graduation_year: r.survey_campaign_id for r in world.history()}
+    _group_with(world, "Both", ids[2023], ids[2024])
+
+    table = {
+        i.graduation_year: i
+        for i in world.run(survey_schedule.list_schedules(world.session))
+    }
+    [box] = world.run(history.list_group_progress(world.session))
+    assert box.name == "Both"
+    assert [r.graduation_year for r in box.rows] == [2024, 2023]  # newest first
+    for r in box.rows:
+        t = table[r.graduation_year]
+        assert r.live is True and r.status == t.status
+        for f in _PROGRESS_FIELDS:
+            assert getattr(r, f) == getattr(t, f), f
+        assert r.no_reply_yet == max(0, t.recipients - t.replied)
+    # Totals: each column summed down the group.
+    assert box.totals.recipients == sum(t.recipients for t in table.values())
+    assert box.totals.replied == sum(t.replied for t in table.values())
+    assert box.totals.non_responders == sum(t.non_responders for t in table.values())
+    assert box.totals.confirmed == sum(t.confirmed for t in table.values())
+
+
+def test_group_progress_frozen_rows_read_as_saved_and_old_freezes_show_dashes(world):
+    _seed_full_campaign(world)
+    world.schedule(2024)
+    world.sent(10, year=2024)
+    ids = {r.graduation_year: r.survey_campaign_id for r in world.history()}
+    world.new_cycle()  # 2023 cycle 1 frozen with the full row
+    # 2024 frozen the old way (as on prod before this change): three numbers only.
+    old = world.s.get(SurveyCampaign, ids[2024])
+    old.frozen_at = datetime.datetime(2026, 12, 2, tzinfo=datetime.UTC)
+    old.frozen_reason = "deleted"
+    old.final_status = "active"
+    old.sent, old.filled_out, old.bounced = 9, 3, 0
+    world.s.commit()
+    _group_with(world, "Mixed", ids[2023], ids[2024])
+
+    [box] = world.run(history.list_group_progress(world.session))
+    by_year = {r.graduation_year: r for r in box.rows}
+    full, legacy = by_year[2023], by_year[2024]
+    assert full.live is False and full.non_responders is not None
+    assert full.recipients == 6 and full.confirmed == 1
+    assert (legacy.recipients, legacy.replied) == (9, 3)
+    for f in ("confirmed", "no_reply_yet", "awaiting_review", "applied", "rejected",
+              "non_responders", "median_fill_seconds"):
+        assert getattr(legacy, f) is None, f
+    # A total over a column one campaign lacks is unknown, not a partial sum.
+    assert box.totals.recipients == 15 and box.totals.replied == full.replied + 3
+    assert box.totals.confirmed is None and box.totals.non_responders is None
+
+    # Frozen means frozen here too.
+    world.replied(5, status="applied")
+    [box] = world.run(history.list_group_progress(world.session))
+    assert {r.graduation_year: r for r in box.rows}[2023].replied == full.replied
+
+
+def test_group_progress_newest_group_first_and_empty(world):
+    assert world.run(history.list_group_progress(world.session)) == []
+    _group_with(world, "First")
+    _group_with(world, "Second")
+    boxes = world.run(history.list_group_progress(world.session))
+    assert [b.name for b in boxes] == ["Second", "First"]
+    assert boxes[0].rows == [] and boxes[0].totals.recipients == 0
+    assert boxes[0].totals.confirmed == 0  # an empty group sums to zero
+
+
+def test_no_per_person_data_leaves_the_group_progress():
+    from app.schemas import survey_campaign as sc
+
+    for model in (sc.SurveyCampaignProgressRow, sc.SurveyCampaignGroupProgress):
+        for banned in ("alumni_id", "email", "name_", "alumni", "sent_to", "first_name"):
+            assert not any(banned in f for f in model.model_fields), banned
+
+
 # ------------------------------------------------------------- authz --------
 
 _ENGINEER_ROUTES = [
@@ -537,6 +705,29 @@ def test_grouping_needs_a_login(client):
 def test_history_read_is_open_to_progress_viewers(client, role):
     app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
     assert client.get("/survey/campaign-history").status_code not in (401, 403)
+
+
+@pytest.mark.parametrize("role", ["student", "full_access", "super_admin", "engineer"])
+def test_group_progress_read_is_open_to_progress_viewers(client, role):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx(role)
+    assert client.get("/survey/campaign-groups/progress").status_code not in (401, 403)
+
+
+def test_group_progress_read_is_closed_to_view_only(client):
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx("view_only")
+    assert client.get("/survey/campaign-groups/progress").status_code == 403
+
+
+def test_group_progress_read_needs_a_login(client):
+    assert client.get("/survey/campaign-groups/progress").status_code in (401, 403)
+
+
+def test_the_group_list_and_every_group_write_stay_engineer_only_for_students(client):
+    # The new read must not have widened anything else: a student still gets
+    # 403 from the engineer's own list and from every write.
+    app.dependency_overrides[get_current_db_user] = lambda: _ctx("student")
+    for method, path, kw in _ENGINEER_ROUTES:
+        assert getattr(client, method)(path, **kw).status_code == 403, (method, path)
 
 
 def test_history_read_is_closed_to_view_only(client):

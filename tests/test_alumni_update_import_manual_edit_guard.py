@@ -317,7 +317,10 @@ def test_commit_result_is_unchanged_by_the_warning():
     # result shape as before #420 — the warning is information, not a gate.
     alumnus = _alumnus(manually_edited_at=_ago(1), profile_updated_by_user_id=7)
     session = _session(alumnus, users=[(7, "Amy", "Adams", "amy@byu.edu")])
-    csv = _csv_bytes(_row_values(byu_id="123456789", last_name="Smith"))
+    # Same first name, so the api#734 name guard stays out of it.
+    csv = _csv_bytes(
+        _row_values(byu_id="123456789", first_name="Jane", last_name="Smith")
+    )
     rows, _errors = import_csv.parse_and_map(csv)
 
     result = _run(import_csv.commit_update(session, rows))
@@ -327,12 +330,13 @@ def test_commit_result_is_unchanged_by_the_warning():
         "unchanged": 0,
         "unmatched": 0,
         "errors": 0,
+        "skipped_name_mismatch": 0,
         "updated_ids": [1],
         "results": [
             {
                 "row": 2,
                 # The row's own name cells, not the stored record's.
-                "name": "Smith",
+                "name": "Jane Smith",
                 "alumni_id": 1,
                 "status": "updated",
                 "message": "Updated.",
@@ -351,8 +355,8 @@ def test_commit_applies_the_same_rows_whether_or_not_they_are_flagged():
                      manually_edited_at=_ago(WINDOW + 10))
     session = _session(recent, extra=[stale])
     csv = _csv_bytes(
-        _row_values(byu_id="111111111", last_name="Smith"),
-        _row_values(byu_id="222222222", last_name="Jones"),
+        _row_values(byu_id="111111111", first_name="Jane", last_name="Smith"),
+        _row_values(byu_id="222222222", first_name="Jane", last_name="Jones"),
     )
     rows, _errors = import_csv.parse_and_map(csv)
 

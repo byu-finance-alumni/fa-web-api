@@ -189,6 +189,11 @@ def _conference(w):
     w.alum(7, industry="Other", secondary="Real Estate", finance_conference_willing=True)
     w.alum(8, industry="Other", finance_conference_willing=True)  # stays "Other"
     w.alum(9, industry="Unknown", finance_conference_willing=True)
+    # api#733: Valuation & Advisory goes to Corporate Finance, any casing, and
+    # as a displayed secondary industry too.
+    w.alum(12, industry="Valuation & Advisory", finance_conference_willing=True)
+    w.alum(13, industry=" valuation & advisory ", finance_conference_willing=True)
+    w.alum(14, industry="Other", secondary="Valuation & Advisory", finance_conference_willing=True)
     # Interested in something else, or nothing: on no conference list.
     w.alum(10, industry="Real Estate", mentor_willing=True)
     w.alum(11, industry="Real Estate")
@@ -198,7 +203,7 @@ def _conference(w):
 def test_conference_lists_split_by_displayed_industry(world):
     _conference(world)
     assert _ids(world, G.conference, L.real_estate) == {1, 2, 7}
-    assert _ids(world, G.conference, L.corporate_finance) == {3}
+    assert _ids(world, G.conference, L.corporate_finance) == {3, 12, 13, 14}
     # Every other industry, INCLUDING no industry at all.
     assert _ids(world, G.conference, L.financial_services) == {4, 5, 6, 8, 9}
 
@@ -209,7 +214,7 @@ def test_conference_summary_counts_match_the_lists(world):
     assert s.title == "Conference Interest"
     assert [(link.key, link.title, link.count) for link in s.links] == [
         (L.real_estate, "Real Estate Conference Alumni Interest", 3),
-        (L.corporate_finance, "Corporate Finance Conference Alumni Interest", 1),
+        (L.corporate_finance, "Corporate Finance Conference Alumni Interest", 4),
         (L.financial_services, "Financial Services Conference Alumni Interest", 5),
     ]
 

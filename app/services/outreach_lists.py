@@ -7,8 +7,9 @@ survey answers; "expressed interest" = the flag is true, and an alum with no
 engagement row has expressed none):
 
   * **Conference Interest** (``finance_conference_willing``), split by INDUSTRY:
-    Real Estate, Corporate Finance, and Financial Services = every other
-    industry INCLUDING no industry, so nobody interested is left off.
+    Real Estate, Corporate Finance (Corporate Finance + Valuation & Advisory,
+    api#733), and Financial Services = every other industry INCLUDING no
+    industry, so nobody interested is left off.
   * **Event Speakers** (``guest_speaker_willing``) and **Event Sponsors**
     (``company_event_sponsor_willing``), split by WORK state: in Utah ("Utah"
     or "UT", any case/spacing) and Out of State = everyone else, including no
@@ -206,7 +207,10 @@ def _in_utah():
     return func.coalesce(state.in_(_UTAH_SPELLINGS), false())
 
 
-_CONFERENCE_SPLIT = ("real estate", "corporate finance")
+#: Industries on the Corporate Finance conference list (api#733: Valuation &
+#: Advisory helpers go to the Corporate Finance conference too).
+_CORPORATE_FINANCE_CONFERENCE = ("corporate finance", "valuation & advisory")
+_CONFERENCE_SPLIT = ("real estate", *_CORPORATE_FINANCE_CONFERENCE)
 
 
 def list_predicate(ref: ListRef):
@@ -220,7 +224,7 @@ def list_predicate(ref: ListRef):
     if ref.key is L.real_estate:
         return willing & (ind == "real estate")
     if ref.key is L.corporate_finance:
-        return willing & (ind == "corporate finance")
+        return willing & ind.in_(_CORPORATE_FINANCE_CONFERENCE)
     if ref.key is L.financial_services:
         # Every other industry, AND no industry: NULL-safe complement.
         return willing & not_(func.coalesce(ind.in_(_CONFERENCE_SPLIT), false()))

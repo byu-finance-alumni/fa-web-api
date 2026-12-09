@@ -218,10 +218,14 @@ class _World:
     def history(self):
         return self.run(history.list_history(self.session))
 
-    def new_cycle(self, start=datetime.date(2026, 12, 4), year=_YEAR):
+    def new_cycle(self, start=datetime.date(2026, 12, 4), year=_YEAR, force=False):
         return self.run(
             survey_schedule.start_new_cycle(
-                self.session, graduation_year=year, start_date=start, actor_user_id=7
+                self.session,
+                graduation_year=year,
+                start_date=start,
+                actor_user_id=7,
+                force=force,
             )
         )
 
@@ -323,7 +327,8 @@ def test_two_advances_keep_both_past_campaigns(world):
     world.new_cycle()
     world.sent(5, cycle=2)
     world.sent(6, cycle=2)
-    world.new_cycle(start=datetime.date(2027, 3, 1))
+    # A second start within 14 days needs force (api#736).
+    world.new_cycle(start=datetime.date(2027, 3, 1), force=True)
     rows = world.history()
     assert [(r.cycle_seq, r.live, r.sent) for r in rows] == [
         (3, True, 0),

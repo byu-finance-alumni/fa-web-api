@@ -12,10 +12,14 @@ without them. That is what "starting a new cycle never loses the previous
 numbers" rests on.
 
 The migration backfills a live row for every existing schedule, and
-:func:`ensure_live_rows` re-does that idempotently on each read, so a campaign
-created by any path (schedule, bulk schedule, manual send) has a row — and an
-id to group — from its first read on. Nothing here reads or returns per-person
-data: only counts leave this module.
+:func:`ensure_live_rows` re-does that idempotently, so a campaign created by any
+path (schedule, bulk schedule, new cycle, manual send) gets a row — and an id to
+group. It runs right after each of those writes (from their routes) and again
+in :func:`run_upkeep`, which the daily survey cron calls together with
+:func:`backfill_frozen_progress`. The reads (``list_history``,
+``list_group_progress``, ``list_round_progress``) are pure reads: they never
+insert, update or commit, and show whatever rows exist. Nothing here reads or
+returns per-person data: only counts leave this module.
 """
 
 from __future__ import annotations
@@ -63,6 +67,8 @@ __all__ = [
     "create_group",
     "default_label",
     "delete_group",
+    "ensure_live_rows",
+    "ensure_live_rows_quietly",
     "freeze_current_cycle",
     "list_group_progress",
     "list_groups",
@@ -70,6 +76,7 @@ __all__ = [
     "list_round_progress",
     "remove_from_group",
     "rename_group",
+    "run_upkeep",
     "set_label",
 ]
 
@@ -169,9 +176,9 @@ async def _live_counts(
 async def ensure_live_rows(session: AsyncSession) -> None:
     """Give every schedule's current cycle a ``survey_campaigns`` row.
 
-    Idempotent; commits only when it inserted something. A concurrent reader
+    Idempotent; commits only when it inserted something. A concurrent caller
     inserting the same row trips the unique key — harmless, rolled back and
-    ignored (the other reader's row is the same row)."""
+    ignored (the other caller's row is the same row). Never called from a read."""
     schedules = (
         await session.execute(select(SurveySchedule.graduation_year, SurveySchedule.cycle_seq))
     ).all()
@@ -191,6 +198,41 @@ async def ensure_live_rows(session: AsyncSession) -> None:
         await session.commit()
     except IntegrityError:
         await session.rollback()
+
+
+async def _rollback_quietly(session: AsyncSession) -> None:
+    try:
+        await session.rollback()
+    except Exception:  # noqa: BLE001 - best effort; the caller already logged
+        log.debug("survey campaigns: rollback after a failed upkeep step failed", exc_info=True)
+
+
+async def ensure_live_rows_quietly(session: AsyncSession) -> None:
+    """:func:`ensure_live_rows` for callers whose own work is already done and
+    must not fail because of it (the routes that create or advance a schedule,
+    and the daily cron). Any error is rolled back and logged; the next run of
+    the daily survey job adds the row instead."""
+    try:
+        await ensure_live_rows(session)
+    except Exception:  # noqa: BLE001 - must never fail the caller
+        log.exception("survey campaigns: adding live campaign rows failed; the daily job retries")
+        await _rollback_quietly(session)
+
+
+async def run_upkeep(session: AsyncSession) -> None:
+    """Keep ``survey_campaigns`` up to date — called by the daily survey cron.
+
+    Gives every schedule's current cycle its row (:func:`ensure_live_rows`) and
+    fills the Progress columns of campaigns frozen before the full row was saved
+    (:func:`backfill_frozen_progress`). Both are idempotent and only ever add or
+    fill in; nothing is deleted or overwritten. Never raises: a failure is
+    rolled back and logged so it can never stop the cron's survey send."""
+    await ensure_live_rows_quietly(session)
+    try:
+        await backfill_frozen_progress(session)
+    except Exception:  # noqa: BLE001 - must never fail the cron
+        log.exception("survey campaigns: Progress backfill failed in the daily job")
+        await _rollback_quietly(session)
 
 
 async def freeze_current_cycle(
@@ -329,8 +371,12 @@ async def _items(
 
 
 async def list_history(session: AsyncSession) -> list[SurveyCampaignHistoryItem]:
-    """Every campaign, newest graduation year first, newest cycle first."""
-    await ensure_live_rows(session)
+    """Every campaign, newest graduation year first, newest cycle first.
+
+    A pure read. A schedule whose current cycle has no row yet (the daily job or
+    the write that created it adds one) is simply not listed until it has one:
+    every item needs a real ``survey_campaign_id`` to be renamed or grouped, and
+    that schedule's numbers are on the Progress table meanwhile."""
     rows = list(
         (
             await session.execute(
@@ -542,8 +588,10 @@ async def backfill_frozen_progress(session: AsyncSession) -> int:
       ``bounced`` are never overwritten — if the recomputed Emailed / Replied
       differ, the saved figures stay (and are logged), and "No reply yet" is
       derived from the saved figures so the row stays self-consistent;
-    * any failure is rolled back and logged; the read then shows dashes as
-      before instead of failing.
+    * any failure is rolled back and logged; the reads keep showing dashes for
+      the missing columns and the next daily run tries again.
+
+    Run by the daily survey cron (:func:`run_upkeep`), never by a read.
     """
     from app.services.survey_schedule import cycle_progress
 
@@ -606,7 +654,7 @@ async def backfill_frozen_progress(session: AsyncSession) -> int:
         await session.commit()
         log.info("survey campaigns: filled the Progress columns of %d frozen row(s)", len(rows))
         return len(rows)
-    except Exception:  # noqa: BLE001 - a backfill must never break the read
+    except Exception:  # noqa: BLE001 - a backfill must never break the daily job
         log.exception("survey campaigns: Progress backfill failed; showing saved columns")
         await session.rollback()
         return 0
@@ -619,9 +667,10 @@ async def list_round_progress(session: AsyncSession) -> list[SurveyCampaignRound
     one round), newest round first, each as a copy of the Progress table —
     newest cohort first, plus the "All years" total.
 
-    Two queries (plus a one-time backfill of rows frozen before the full row was
-    saved). Numbers only; nothing per person."""
-    await backfill_frozen_progress(session)
+    One query, and a pure read. A row frozen before the full row was saved
+    shows only the columns it has (the rest ``None``) until the daily job's
+    :func:`backfill_frozen_progress` fills them. Numbers only; nothing per
+    person."""
     frozen = (
         (
             await session.execute(
@@ -667,14 +716,14 @@ async def list_group_progress(session: AsyncSession) -> list[SurveyCampaignGroup
       computed by :func:`survey_schedule.current_cycle_progress` — the same
       aggregates the Progress table is built from, so the two always agree.
     * FROZEN campaign: the numbers saved when its cycle ended. One frozen before
-      the full row was saved has only Emailed / Replied; the rest is ``None``.
+      the full row was saved has only Emailed / Replied; the rest is ``None``
+      until the daily job's :func:`backfill_frozen_progress` fills it in.
     * A live row left behind on a cycle that is no longer current (an advance
       that predates api#714): Emailed / Replied for its own cycle, rest ``None``.
 
-    Numbers only; nothing per person."""
+    A pure read. Numbers only; nothing per person."""
     from app.services.survey_schedule import current_cycle_progress
 
-    await backfill_frozen_progress(session)
     groups = list(
         (
             await session.execute(

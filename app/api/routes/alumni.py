@@ -28,7 +28,7 @@ import datetime
 import posixpath
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2116,6 +2116,7 @@ async def update_import_alumni(
     config: PermissionConfig,
     session: SessionDep,
     file: Annotated[UploadFile, File()],
+    apply_anyway_rows: Annotated[str | None, Form()] = None,
 ) -> dict | JSONResponse:
     """Commit a bulk UPDATE from an uploaded CSV (full_access).
 
@@ -2125,7 +2126,13 @@ async def update_import_alumni(
     two agree on which columns count. Blank cells are left unchanged, columns the
     file omits are left unchanged, unrecognized columns are ignored; unmatched
     rows are reported, never created; rows with no effective change are reported
-    ``unchanged``. An unusable header row updates nothing."""
+    ``unchanged``. An unusable header row updates nothing.
+
+    Name guard (api#734): a row whose BYU ID / Net ID matches but whose name
+    clearly belongs to someone else is SKIPPED (``skipped_name_mismatch``)
+    unless its 1-based row number is listed in ``apply_anyway_rows``
+    (comma-separated) — the preview's "Apply anyway" tick. The mismatch itself
+    is recomputed server-side; the field can only override, never suppress."""
     file_bytes = await _read_capped(file)
     if file_bytes is None:
         return _too_large_response()
@@ -2161,6 +2168,7 @@ async def update_import_alumni(
         rows,
         actor_user_id=user.user_id,
         can_change_identity=can_change_identity,
+        apply_anyway_rows=import_csv.parse_row_numbers(apply_anyway_rows),
     )
 
 

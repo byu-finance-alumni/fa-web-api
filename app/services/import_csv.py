@@ -38,6 +38,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import search_terms
 from app.core.audit_context import AUDIT_SOURCE_IMPORT, audit_source_scope
 from app.core.data_rules import UNKNOWN, is_unknown
 from app.core.dropdowns import (
@@ -1624,6 +1625,92 @@ _UPDATE_SECTION_MODELS: dict[str, type] = {
 MANUAL_EDIT_WARNING_WINDOW_DAYS = 30
 
 
+def _name_key(value: object) -> str:
+    """Comparison form of a name: case, whitespace, accents and punctuation
+    ignored ("O'Brien-Núñez" == "obrien nunez"). Blank/None -> ""."""
+    if value is None:
+        return ""
+    return search_terms.normalize(str(value))
+
+
+def names_clearly_differ(
+    file_first: object,
+    file_last: object,
+    db_first: object,
+    db_last: object,
+) -> bool:
+    """Does an update row's name CLEARLY belong to someone else? (api#734)
+
+    A row is matched to a stored alumnus by BYU ID / Net ID alone, so a wrong ID
+    in the sheet silently overwrote a different person's record with this row's
+    name and details. This is the guard. Names are compared normalized
+    (:func:`_name_key`: case, whitespace, accents, punctuation ignored).
+
+    The rule (Jake, 2026-12-09), kept deliberately simple:
+
+      * the file has NO last name -> never flagged (a row with no name in the
+        file, or only a first name, has nothing reliable to compare);
+      * last names match -> NOT flagged (the first name may be a nickname or
+        preferred name: "Bill" vs "William");
+      * last names differ AND the file has no first name -> FLAGGED;
+      * last names differ AND first names differ -> FLAGGED;
+      * last names differ but first names match -> NOT flagged (most often a
+        married-name change; we do not try to be cleverer than that).
+
+    A stored blank last name counts as "differs" from a filled one, so a
+    first-name mismatch on such a record still flags.
+    """
+    file_last_key = _name_key(file_last)
+    if not file_last_key:
+        return False
+    if file_last_key == _name_key(db_last):
+        return False
+    file_first_key = _name_key(file_first)
+    if not file_first_key:
+        return True
+    return file_first_key != _name_key(db_first)
+
+
+def _full_name(first: object, last: object) -> str:
+    """"First Last" for display, skipping blanks."""
+    return " ".join(
+        str(part).strip() for part in (first, last) if part and str(part).strip()
+    )
+
+
+def _name_mismatch(payload: dict, alumnus: Alumni) -> dict | None:
+    """The preview's ``name_mismatch`` entry for a matched row, or None.
+
+    ``file_name`` is the name as the sheet spells it, ``database_name`` the
+    stored one, so the UI can say "Name doesn't match: file says X, database
+    has Y". A flagged row is SKIPPED by :func:`commit_update` unless its row
+    number is in ``apply_anyway_rows``."""
+    file_first = payload.get("first_name")
+    file_last = payload.get("last_name")
+    if not names_clearly_differ(
+        file_first, file_last, alumnus.first_name, alumnus.last_name
+    ):
+        return None
+    return {
+        "file_name": _full_name(file_first, file_last),
+        "database_name": _full_name(alumnus.first_name, alumnus.last_name)
+        or "(no name on file)",
+    }
+
+
+def parse_row_numbers(raw: str | None) -> set[int]:
+    """Parse a comma/newline-separated list of 1-based row numbers (the
+    ``apply_anyway_rows`` form field). Non-numeric tokens are ignored."""
+    wanted: set[int] = set()
+    if not raw:
+        return wanted
+    for token in raw.replace("\n", ",").split(","):
+        token = token.strip()
+        if token.isdigit() and len(token) <= 9:
+            wanted.add(int(token))
+    return wanted
+
+
 def _to_jsonable(value: object) -> object:
     """Serialize a diff value (dates -> ISO) so old/new are JSON-safe."""
     if isinstance(value, (datetime.date, datetime.datetime)):
@@ -1888,6 +1975,9 @@ async def _evaluate_update_row(
         # Set only for a row that CHANGES something on a recently hand-edited
         # record (#420); every other outcome leaves it None.
         "overwrites_manual_edit": None,
+        # Set only on a matched row whose name clearly belongs to someone else
+        # (api#734); such a row is skipped on apply unless overridden.
+        "name_mismatch": None,
     }
 
     # A mapping-stage coercion error (bad date/number/industry) rejects the row.
@@ -1903,6 +1993,10 @@ async def _evaluate_update_row(
         return base
 
     base["alumni_id"] = alumni_id
+    alumnus = await alumni_service.get_alumni(session, alumni_id)
+    # Wrong-ID guard (api#734): checked before validation so the flag shows on
+    # every matched row, whatever else is wrong with it.
+    base["name_mismatch"] = _name_mismatch(row["payload"], alumnus)
     # Validate the non-blank cells against the PARTIAL (all-optional) update schema
     # — never the create schema, so a required-field error can't fire on update.
     try:
@@ -1911,7 +2005,6 @@ async def _evaluate_update_row(
         base["error"] = _format_validation_error(exc)
         return base
 
-    alumnus = await alumni_service.get_alumni(session, alumni_id)
     # jsonable=False keeps dates as date objects so they compare equal to the ORM
     # values; _to_jsonable serializes them for the report.
     cleaned, _changes = hygiene.clean_alumni_payload(model, jsonable=False)
@@ -1944,12 +2037,18 @@ async def evaluate_update(session: AsyncSession, rows: list[dict]) -> dict:
     ``overwrites_manual_edit`` (#420), and ``summary.overwrites_manual_edit``
     counts them so the UI can lead with "3 of 2,000 rows overwrite a recent
     edit" without walking every row. Informational only — nothing here changes
-    what a commit writes."""
+    what a commit writes.
+
+    Matched rows whose name clearly belongs to someone else carry
+    ``name_mismatch`` (api#734, rule in :func:`names_clearly_differ`), counted
+    in ``summary.name_mismatches``. Unlike the manual-edit warning this one DOES
+    change the commit: ``commit_update`` skips those rows unless overridden."""
     existing = await _load_existing_index(session)
 
     out_rows: list[dict] = []
     matched = unmatched = with_changes = errors = 0
     overwrites_manual_edit = 0
+    name_mismatches = 0
     # (warning dict, editor user id) for each flagged row, so every editor NAME
     # can be resolved in a single query after the loop instead of one per row.
     # The warning dicts are the same objects already in ``out_rows``, so filling
@@ -1967,6 +2066,8 @@ async def evaluate_update(session: AsyncSession, rows: list[dict]) -> dict:
             with_changes += 1
         elif status == "error":
             errors += 1
+        if report["name_mismatch"] is not None:
+            name_mismatches += 1
         warning = report["overwrites_manual_edit"]
         if warning is not None:
             overwrites_manual_edit += 1
@@ -1999,6 +2100,7 @@ async def evaluate_update(session: AsyncSession, rows: list[dict]) -> dict:
             "with_changes": with_changes,
             "errors": errors,
             "overwrites_manual_edit": overwrites_manual_edit,
+            "name_mismatches": name_mismatches,
         },
         "rows": out_rows,
     }
@@ -2062,8 +2164,16 @@ async def commit_update(
     actor_user_id: int | None = None,
     *,
     can_change_identity: bool = False,
+    apply_anyway_rows: set[int] | frozenset[int] = frozenset(),
 ) -> dict:
     """Re-evaluate *rows* and apply every matched, changed row in ONE transaction.
+
+    Name guard (api#734): a changed row the re-evaluation flags with
+    ``name_mismatch`` is NOT applied — it is reported ``skipped_name_mismatch``
+    — unless its 1-based row number is in *apply_anyway_rows* (the operator
+    ticked "Apply anyway" in the preview). The flag is recomputed here from the
+    file and the stored record, never taken from the client, so the client can
+    only ever ask to override; it cannot hide a mismatch.
 
     Mirrors ``commit_import``'s stance: re-evaluate rather than trust a client
     preview; apply each matched row via ``alumni_service.update_alumni`` (so
@@ -2074,7 +2184,7 @@ async def commit_update(
     failure rolls back only that row. Unmatched rows are reported, never created;
     rows with no effective change are reported ``unchanged``. Returns:
         ``{"updated": int, "unchanged": int, "unmatched": int, "errors": int,
-           "updated_ids": [int],
+           "skipped_name_mismatch": int, "updated_ids": [int],
            "results": [{"row","name","alumni_id","status","message"}]}``
     """
     report = await evaluate_update(session, rows)
@@ -2083,6 +2193,7 @@ async def commit_update(
     updated_ids: list[int] = []
     results: list[dict] = []
     updated = unchanged = unmatched = errors = 0
+    skipped_name_mismatch = 0
 
     real_commit = session.commit
     real_refresh = getattr(session, "refresh", None)
@@ -2129,6 +2240,24 @@ async def commit_update(
                     "alumni_id": evaluated["alumni_id"],
                     "status": "unchanged",
                     "message": "No changes.",
+                }
+            )
+            continue
+
+        mismatch = evaluated.get("name_mismatch")
+        if mismatch is not None and row_num not in apply_anyway_rows:
+            skipped_name_mismatch += 1
+            results.append(
+                {
+                    "row": row_num,
+                    "name": evaluated["name"],
+                    "alumni_id": evaluated["alumni_id"],
+                    "status": "skipped_name_mismatch",
+                    "message": (
+                        "Skipped: name doesn't match (file says "
+                        f"{mismatch['file_name']}, database has "
+                        f"{mismatch['database_name']})."
+                    ),
                 }
             )
             continue
@@ -2196,6 +2325,7 @@ async def commit_update(
         "unchanged": unchanged,
         "unmatched": unmatched,
         "errors": errors,
+        "skipped_name_mismatch": skipped_name_mismatch,
         "updated_ids": updated_ids,
         "results": results,
     }

@@ -226,7 +226,9 @@ def test_import_update_route_passes_the_archive_capability(monkeypatch, grant_ar
 
     seen: dict = {}
 
-    async def _commit(_session, rows, *, actor_user_id, can_change_identity):
+    async def _commit(
+        _session, rows, *, actor_user_id, can_change_identity, apply_anyway_rows=frozenset()
+    ):
         seen["can_change_identity"] = can_change_identity
         return {
             "updated": 0, "unchanged": 0, "unmatched": 0, "errors": 0,

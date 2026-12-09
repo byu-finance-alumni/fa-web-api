@@ -107,6 +107,9 @@ class AlumniUpdateSummary(BaseModel):
     #: every row. Defaults to 0 because the header-error early return in the
     #: route builds a summary of zeroes by hand.
     overwrites_manual_edit: int = 0
+    #: How many rows carry ``name_mismatch`` (api#734). Defaults to 0 for the
+    #: same header-error reason as above.
+    name_mismatches: int = 0
 
 
 class AlumniUpdateFieldChange(BaseModel):
@@ -145,6 +148,19 @@ class AlumniUpdateManualEditWarning(BaseModel):
     edited_by_source: str = "unknown"
 
 
+class AlumniUpdateNameMismatch(BaseModel):
+    """Set on a matched preview row whose name clearly belongs to someone else
+    (api#734): the BYU ID / Net ID matched, but the first/last name in the file
+    does not (rule: ``import_csv.names_clearly_differ``). Unlike
+    ``overwrites_manual_edit`` this BLOCKS: the commit skips the row unless its
+    row number is sent in ``apply_anyway_rows``."""
+
+    #: The name as the uploaded file spells it.
+    file_name: str
+    #: The name currently stored on the matched record.
+    database_name: str
+
+
 class AlumniUpdateRowReport(BaseModel):
     """Per-row detail in an update preview.
 
@@ -165,6 +181,9 @@ class AlumniUpdateRowReport(BaseModel):
     #: record (#420); null everywhere else, including a matched row whose values
     #: all already agree (it overwrites nothing).
     overwrites_manual_edit: AlumniUpdateManualEditWarning | None = None
+    #: Present only on a matched row whose name clearly differs from the stored
+    #: one (api#734); the row is skipped on apply unless overridden.
+    name_mismatch: AlumniUpdateNameMismatch | None = None
 
 
 class AlumniUpdatePreview(BaseModel):
@@ -183,7 +202,8 @@ class AlumniUpdatePreview(BaseModel):
 
 class AlumniUpdateRowResult(BaseModel):
     """Per-row outcome in an update commit. ``status`` is ``updated``,
-    ``unchanged``, ``unmatched``, ``unmatched_archived``, or ``error``."""
+    ``unchanged``, ``unmatched``, ``unmatched_archived``,
+    ``skipped_name_mismatch`` (api#734), or ``error``."""
 
     row: int
     name: str | None = None
@@ -199,6 +219,9 @@ class AlumniUpdateResult(BaseModel):
     unchanged: int
     unmatched: int
     errors: int
+    #: Rows not applied because their name didn't match the stored record and
+    #: the operator didn't tick "Apply anyway" (api#734).
+    skipped_name_mismatch: int = 0
     updated_ids: list[int]
     results: list[AlumniUpdateRowResult]
 

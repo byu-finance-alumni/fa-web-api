@@ -595,7 +595,12 @@ def test_bulk_import_writes_the_same_record_changes_as_before():
         sections={"current_employment": employment},
     )
     csv = _csv_bytes(
-        _row_values(byu_id="123456789", last_name="Smith", current_employer="New Co")
+        _row_values(
+            byu_id="123456789",
+            first_name="Jane",
+            last_name="Smith",
+            current_employer="New Co",
+        )
     )
     rows, errors = import_csv.parse_and_map(csv)
     assert errors == []
@@ -634,7 +639,12 @@ def test_bulk_import_captures_core_and_section_values_as_import():
         sections={"current_employment": employment},
     )
     csv = _csv_bytes(
-        _row_values(byu_id="123456789", last_name="Smith", current_employer="New Co")
+        _row_values(
+            byu_id="123456789",
+            first_name="Jane",
+            last_name="Smith",
+            current_employer="New Co",
+        )
     )
     rows, _ = import_csv.parse_and_map(csv)
 
@@ -656,13 +666,19 @@ def test_bulk_import_gives_each_record_its_own_change_set():
         (2, "222222222", None, "John", "Roe", 2019, False),
     ]
     alumni = {
-        1: Alumni(alumni_id=1, byu_id="111111111", last_name="Doe", archived=False),
-        2: Alumni(alumni_id=2, byu_id="222222222", last_name="Roe", archived=False),
+        1: Alumni(
+            alumni_id=1, byu_id="111111111", first_name="Jane", last_name="Doe",
+            archived=False,
+        ),
+        2: Alumni(
+            alumni_id=2, byu_id="222222222", first_name="John", last_name="Roe",
+            archived=False,
+        ),
     }
     session = FakeUpdateSession(index_rows=index, alumni=alumni)
     csv = _csv_bytes(
-        _row_values(byu_id="111111111", last_name="Smith"),
-        _row_values(byu_id="222222222", last_name="Jones"),
+        _row_values(byu_id="111111111", first_name="Jane", last_name="Smith"),
+        _row_values(byu_id="222222222", first_name="John", last_name="Jones"),
     )
     rows, _ = import_csv.parse_and_map(csv)
 
@@ -676,9 +692,16 @@ def test_the_import_source_does_not_leak_out_of_commit_update():
     """A bulk run must not leave the process labelling later hand edits as
     imports — the failure mode a module-global would produce."""
     index = [(1, "123456789", None, "Jane", "Doe", 2018, False)]
-    alumni = {1: Alumni(alumni_id=1, byu_id="123456789", last_name="Doe", archived=False)}
+    alumni = {
+        1: Alumni(
+            alumni_id=1, byu_id="123456789", first_name="Jane", last_name="Doe",
+            archived=False,
+        )
+    }
     session = FakeUpdateSession(index_rows=index, alumni=alumni)
-    csv = _csv_bytes(_row_values(byu_id="123456789", last_name="Smith"))
+    csv = _csv_bytes(
+        _row_values(byu_id="123456789", first_name="Jane", last_name="Smith")
+    )
     rows, _ = import_csv.parse_and_map(csv)
     asyncio.run(import_csv.commit_update(session, rows, actor_user_id=9))
 

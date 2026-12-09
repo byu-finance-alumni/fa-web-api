@@ -101,6 +101,7 @@ from app.schemas.survey import (
 from app.services import (
     opportunity_links,
     survey_bounces,
+    survey_campaign_history,
     survey_email,
     survey_message,
     survey_one_off,
@@ -733,13 +734,16 @@ async def send_survey_campaign(
     what is in `survey_send_log`). An existing campaign is never replaced —
     changing a campaign's start date is `POST /schedules`, and re-running the
     year is `POST /schedules/{year}/new-cycle`."""
-    return await survey_email.send_campaign(
+    result = await survey_email.send_campaign(
         session,
         graduation_year=grad_year,
         actor_user_id=user.user_id,
         dry_run=dry_run,
         limit=limit,
     )
+    if not dry_run:
+        await survey_campaign_history.ensure_live_rows_quietly(session)
+    return result
 
 
 @router.get(
@@ -960,12 +964,14 @@ async def create_survey_schedule(
     """Create — or replace — the auto-send schedule for a graduation year."""
     if not _GRAD_YEAR_MIN <= body.graduation_year <= _GRAD_YEAR_MAX:
         raise InvalidRequestError("Graduation year is out of range.")
-    return await survey_schedule.create_schedule(
+    item = await survey_schedule.create_schedule(
         session,
         graduation_year=body.graduation_year,
         start_date=body.start_date,
         actor_user_id=user.user_id,
     )
+    await survey_campaign_history.ensure_live_rows_quietly(session)
+    return item
 
 
 @router.get(
@@ -1015,6 +1021,8 @@ async def start_survey_new_cycle(
     )
     if item is None:
         raise NotFoundError("No schedule exists for that graduation year.")
+    # The new cycle's campaign row (the old one was frozen inside the advance).
+    await survey_campaign_history.ensure_live_rows_quietly(session)
     return item
 
 
@@ -1030,11 +1038,13 @@ async def create_survey_schedules_bulk(
     for item in body.schedules:
         if not _GRAD_YEAR_MIN <= item.graduation_year <= _GRAD_YEAR_MAX:
             raise InvalidRequestError("Graduation year is out of range.")
-    return await survey_schedule.create_schedules_bulk(
+    items = await survey_schedule.create_schedules_bulk(
         session,
         items=body.schedules,
         actor_user_id=user.user_id,
     )
+    await survey_campaign_history.ensure_live_rows_quietly(session)
+    return items
 
 
 @router.get(
@@ -1576,7 +1586,13 @@ async def _run_cron(request: Request, session: AsyncSession) -> SurveyScheduleRu
     everything, so it is never open by default.
     """
     verify_cron_secret(request)
-    return await survey_schedule.run_due_schedules(session)
+    try:
+        return await survey_schedule.run_due_schedules(session)
+    finally:
+        # Campaign-history upkeep runs on every cron call, after the send and
+        # whatever its outcome. It never raises, so it cannot change the
+        # send's result.
+        await survey_campaign_history.run_upkeep(session)
 
 
 @router.post("/cron/run", response_model=SurveyScheduleRunSummary)

@@ -215,15 +215,29 @@ class _World:
     def run(self, coro):
         return asyncio.run(coro)
 
-    def history(self):
+    def upkeep(self):
+        """What the daily survey cron does for the campaign history."""
+        return self.run(history.run_upkeep(self.session))
+
+    def read_history(self):
+        """The GET alone — a pure read."""
         return self.run(history.list_history(self.session))
 
+    def history(self):
+        """The history as a reader sees it once the daily job has run."""
+        self.upkeep()
+        return self.read_history()
+
     def new_cycle(self, start=datetime.date(2026, 12, 4), year=_YEAR):
-        return self.run(
+        """What ``POST /schedules/{year}/new-cycle`` does: advance, then add the
+        new cycle's live row."""
+        item = self.run(
             survey_schedule.start_new_cycle(
                 self.session, graduation_year=year, start_date=start, actor_user_id=7
             )
         )
+        self.run(history.ensure_live_rows_quietly(self.session))
+        return item
 
 
 def _seed_campaign(w: _World):
@@ -609,6 +623,7 @@ def test_group_progress_frozen_rows_read_as_saved_and_old_freezes_are_filled(wor
     world.s.commit()
     _group_with(world, "Mixed", ids[2023], ids[2024])
 
+    world.upkeep()
     [box] = world.run(history.list_group_progress(world.session))
     by_year = {r.graduation_year: r for r in box.rows}
     full, legacy = by_year[2023], by_year[2024]
@@ -700,6 +715,7 @@ def test_an_old_three_column_freeze_is_filled_with_what_the_table_showed(world, 
     world.s.commit()
     world.sent(7, cycle=2)
 
+    world.upkeep()
     [rnd] = _rounds(world)
     [r] = rnd.rows
     assert r.cycle_seq == 1 and r.live is False
@@ -725,6 +741,7 @@ def test_an_old_three_column_freeze_is_filled_with_what_the_table_showed(world, 
         raise AssertionError("recomputed a filled row")
 
     monkeypatch.setattr(survey_schedule, "cycle_progress", _boom)
+    world.upkeep()
     [again] = _rounds(world)
     assert again.rows[0].confirmed == before.confirmed
 
@@ -737,6 +754,7 @@ def test_the_backfill_keeps_saved_figures_that_disagree(world):
     row.sent, row.filled_out, row.bounced = 99, 50, 3
     world.s.commit()
 
+    world.upkeep()
     [rnd] = _rounds(world)
     [r] = rnd.rows
     assert (r.recipients, r.replied) == (99, 50)  # saved wins
@@ -746,7 +764,7 @@ def test_the_backfill_keeps_saved_figures_that_disagree(world):
     assert world.s.get(SurveyCampaign, row.survey_campaign_id).bounced == 3
 
 
-def test_a_failing_backfill_does_not_break_the_read(world, monkeypatch):
+def test_a_failing_backfill_does_not_break_the_daily_job_or_the_read(world, monkeypatch):
     _seed_full_campaign(world)
     world.new_cycle()
     row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
@@ -756,8 +774,103 @@ def test_a_failing_backfill_does_not_break_the_read(world, monkeypatch):
         raise RuntimeError("db hiccup")
 
     monkeypatch.setattr(survey_schedule, "cycle_progress", _boom)
+    world.upkeep()  # does not raise
     [rnd] = _rounds(world)
     assert rnd.rows[0].recipients == 6 and rnd.rows[0].confirmed is None
+
+
+# ------------------------------------------- the GETs are pure reads -------
+
+
+def _forbid_writes(w: _World) -> list[str]:
+    """Record any commit / flush / add / delete the session sees."""
+    calls: list[str] = []
+
+    async def _commit():
+        calls.append("commit")
+
+    async def _flush():
+        calls.append("flush")
+
+    async def _delete(_obj):
+        calls.append("delete")
+
+    def _add(_obj):
+        calls.append("add")
+
+    w.session.commit = _commit
+    w.session.flush = _flush
+    w.session.delete = _delete
+    w.session.add = _add
+    return calls
+
+
+def test_the_history_read_writes_nothing_and_lists_what_exists(world):
+    _seed_campaign(world)  # a schedule with no campaign row yet
+    calls = _forbid_writes(world)
+    assert world.read_history() == []
+    assert calls == []
+    assert world.s.scalars(select(SurveyCampaign)).all() == []
+    assert not world.s.new and not world.s.dirty
+
+
+def test_the_daily_job_adds_the_missing_live_row(world):
+    _seed_campaign(world)
+    assert world.read_history() == []
+    world.upkeep()
+    [item] = world.read_history()
+    assert item.live is True and item.sent == 4
+    world.upkeep()  # idempotent
+    assert len(world.s.scalars(select(SurveyCampaign)).all()) == 1
+
+
+def test_a_new_cycle_is_listed_without_waiting_for_the_daily_job(world):
+    _seed_campaign(world)
+    world.upkeep()
+    world.new_cycle()  # the route adds the new cycle's row
+    rows = world.read_history()
+    assert [(r.cycle_seq, r.live) for r in rows] == [(2, True), (1, False)]
+
+
+def test_the_progress_reads_write_nothing_and_leave_old_freezes_for_the_job(world):
+    _seed_full_campaign(world)
+    world.new_cycle()
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    _strip_to_old_freeze(world, row)
+    _group_with(world, "Old", row.survey_campaign_id)
+    _group_with(world, "Empty")
+    world.s.expire_all()
+
+    calls = _forbid_writes(world)
+    [_empty, box] = world.run(history.list_group_progress(world.session))  # newest first
+    assert [r.confirmed for r in box.rows] == [None]  # shown as saved
+    assert _rounds(world) == []  # its only campaign is grouped
+    world.s.execute(SurveyCampaignGroupMember.__table__.delete())
+    world.s.commit()
+    [rnd] = _rounds(world)
+    assert rnd.rows[0].recipients == 6 and rnd.rows[0].confirmed is None
+    assert calls == []
+    world.s.expire_all()
+    assert world.s.get(SurveyCampaign, row.survey_campaign_id).confirmed is None
+
+
+def test_upkeep_never_raises_and_still_backfills_when_adding_rows_fails(world, monkeypatch):
+    _seed_full_campaign(world)
+    world.new_cycle()
+    row = world.s.scalars(select(SurveyCampaign).where(SurveyCampaign.cycle_seq == 1)).one()
+    _strip_to_old_freeze(world, row)
+
+    async def _boom(_session):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(history, "ensure_live_rows", _boom)
+    world.upkeep()  # does not raise
+    world.s.expire_all()
+    assert world.s.get(SurveyCampaign, row.survey_campaign_id).confirmed is not None
+
+
+def test_upkeep_never_raises_without_a_database():
+    asyncio.run(history.run_upkeep(None))
 
 
 def test_rounds_group_by_end_day_newest_first_with_totals(world):

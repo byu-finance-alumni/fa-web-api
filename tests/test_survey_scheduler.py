@@ -1912,3 +1912,86 @@ def test_cron_accepts_get_from_vercel(client, monkeypatch):
     )
     assert resp.status_code == 200
     assert ran == [True]
+
+
+# ------------------------------------- campaign-history upkeep on the cron --
+
+
+def _stub_upkeep(monkeypatch, sink):
+    from app.services import survey_campaign_history
+
+    async def fake_upkeep(session):
+        sink.append("upkeep")
+
+    monkeypatch.setattr(survey_campaign_history, "run_upkeep", fake_upkeep)
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_cron_runs_the_campaign_history_upkeep_after_the_send(client, monkeypatch, method):
+    order = []
+    _set_cron_secret(monkeypatch, "topsecret")
+
+    async def fake_run(session, actor_user_id=None):
+        order.append("send")
+        return SurveyScheduleRunSummary(ran=[])
+
+    monkeypatch.setattr(survey_schedule, "run_due_schedules", fake_run)
+    _stub_upkeep(monkeypatch, order)
+    resp = getattr(client, method)(
+        "/survey/cron/run", headers={"Authorization": "Bearer topsecret"}
+    )
+    assert resp.status_code == 200
+    assert order == ["send", "upkeep"]
+
+
+def test_cron_upkeep_is_not_run_for_an_unauthorized_call(client, monkeypatch):
+    calls = []
+    _set_cron_secret(monkeypatch, "topsecret")
+    _stub_run(monkeypatch, calls)
+    _stub_upkeep(monkeypatch, calls)
+    assert client.get("/survey/cron/run").status_code == 401
+    assert calls == []
+
+
+def test_a_failing_upkeep_does_not_block_or_change_the_send(client, monkeypatch):
+    from app.services import survey_campaign_history
+
+    ran = []
+    _set_cron_secret(monkeypatch, "topsecret")
+    _stub_run(monkeypatch, ran)
+
+    async def boom(_session):
+        raise RuntimeError("db hiccup")
+
+    # Both upkeep steps fail; the real ``run_upkeep`` swallows and logs them.
+    monkeypatch.setattr(survey_campaign_history, "ensure_live_rows", boom)
+    monkeypatch.setattr(survey_campaign_history, "backfill_frozen_progress", boom)
+    resp = client.get(
+        "/survey/cron/run", headers={"Authorization": "Bearer topsecret"}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "ran": [],
+        "skipped_locked": False,
+        "one_off_reminders_sent": 0,
+    }
+    assert ran == [True]
+
+
+def test_upkeep_still_runs_when_the_send_fails(client, monkeypatch):
+    from app.core.errors import ServiceError
+
+    calls = []
+    _set_cron_secret(monkeypatch, "topsecret")
+
+    async def failing_run(session, actor_user_id=None):
+        calls.append("send")
+        raise ServiceError("SURVEY_FROM_EMAIL is not configured.")
+
+    monkeypatch.setattr(survey_schedule, "run_due_schedules", failing_run)
+    _stub_upkeep(monkeypatch, calls)
+    resp = client.get(
+        "/survey/cron/run", headers={"Authorization": "Bearer topsecret"}
+    )
+    assert resp.status_code >= 500
+    assert calls == ["send", "upkeep"]

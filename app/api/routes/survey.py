@@ -1012,12 +1012,17 @@ async def start_survey_new_cycle(
     schedule without advancing the cycle (Jake, 2026-08-03). That one is the
     "I mistyped the start date" correction and must never re-email anyone; this
     one is the annual re-run and always will. Confirm with the user against
-    `new-cycle/preview` first — the send it sets up cannot be recalled."""
+    `new-cycle/preview` first — the send it sets up cannot be recalled.
+
+    409 when the year's current cycle was itself started less than 14 days ago
+    (api#736: a second press would abandon its reminders and re-send the first
+    survey), unless the body sets `force: true`."""
     item = await survey_schedule.start_new_cycle(
         session,
         graduation_year=grad_year,
         start_date=body.start_date,
         actor_user_id=user.user_id,
+        force=body.force,
     )
     if item is None:
         raise NotFoundError("No schedule exists for that graduation year.")

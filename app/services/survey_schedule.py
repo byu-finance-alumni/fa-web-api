@@ -70,6 +70,7 @@ import io
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, not_, null, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,6 +82,7 @@ from app.models.alumni import Alumni
 from app.models.audit import AuditLog
 from app.models.contact import AlumniContactInfo
 from app.models.employment import CurrentEmployment
+from app.models.survey_campaign import FROZEN_NEW_CYCLE, SurveyCampaign
 from app.models.survey_response import SurveyResponse
 from app.models.survey_retirement import SurveyCampaignRetirement
 from app.models.survey_schedule import SurveySchedule, SurveySendLog
@@ -1664,6 +1666,71 @@ async def create_schedule(
     return item
 
 
+# ------------------------------------ double-start guard (api#736) -----------
+#
+# "Start new cycle for all years" loops one `new-cycle` call per year. A second
+# press (or a double-click) restarted every year AGAIN: the in-flight +7 / +14
+# reminders of the cycle just started were abandoned and the whole cohort got the
+# FIRST survey a second time. So a year whose current cycle was started by
+# `start_new_cycle` within this many days is refused with a 409 unless the
+# caller sends ``force=true`` (the single-year button, after an explicit
+# confirm). 14 days = the full initial / +7 / +14 cadence: inside it, the cycle
+# just started has not finished sending yet.
+NEW_CYCLE_COOLDOWN_DAYS = 14
+
+# The date staff see ("already started a new cycle on Dec 2, 2026") is the
+# Provo calendar day, not the UTC one — an evening press would read as tomorrow.
+_RESTART_TZ = ZoneInfo("America/Denver")
+
+
+async def cycle_restarted_at(
+    session: AsyncSession, sched: SurveySchedule
+) -> datetime.datetime | None:
+    """When ``sched``'s current cycle was started by :func:`start_new_cycle`.
+
+    There is no "cycle started at" column on the schedule; the moment a new cycle
+    starts is the moment the previous one is FROZEN (same transaction, reason
+    ``new_cycle``), so that row's ``frozen_at`` is the start time. Read the
+    year's most recent frozen campaign (highest cycle):
+
+    * reason ``new_cycle`` -> the current cycle (or one started straight after
+      it that emailed nobody, which freezes nothing) began then;
+    * reason ``deleted`` -> the schedule was deleted and re-created since, so
+      the current cycle was NOT started by a new-cycle press -> None.
+
+    None as well for a year never re-cycled. Not the audit log: an engineer's
+    audit rows are rerouted to ``engineer_action_log``."""
+    row = (
+        await session.execute(
+            select(SurveyCampaign)
+            .where(
+                SurveyCampaign.graduation_year == sched.graduation_year,
+                SurveyCampaign.frozen_at.is_not(None),
+                SurveyCampaign.cycle_seq < sched.cycle_seq,
+            )
+            .order_by(SurveyCampaign.cycle_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.frozen_reason != FROZEN_NEW_CYCLE:
+        return None
+    at = row.frozen_at
+    if at.tzinfo is None:  # SQLite hands back naive datetimes; they are UTC.
+        at = at.replace(tzinfo=datetime.UTC)
+    return at
+
+
+def _recent_restart_date(at: datetime.datetime | None) -> datetime.date | None:
+    """The local day of a restart still inside the cooldown, else None."""
+    if at is None or _now() - at >= datetime.timedelta(days=NEW_CYCLE_COOLDOWN_DAYS):
+        return None
+    return at.astimezone(_RESTART_TZ).date()
+
+
+def _format_day(d: datetime.date) -> str:
+    return f"{d:%b} {d.day}, {d.year}"
+
+
 async def preview_new_cycle(
     session: AsyncSession, graduation_year: int
 ) -> SurveyNewCyclePreview | None:
@@ -1693,6 +1760,7 @@ async def preview_new_cycle(
     ).scalar_one_or_none()
     if sched is None:
         return None
+    restarted_on = _recent_restart_date(await cycle_restarted_at(session, sched))
     # Same eligibility the send itself uses, so the preview cannot promise a
     # different population than the campaign would actually reach.
     recipients = await survey_email._load_recipients(session, graduation_year)
@@ -1717,6 +1785,8 @@ async def preview_new_cycle(
         current_status=sched.status,
         would_email=len(eligible_ids),
         previously_emailed=len(eligible_ids & already),
+        already_restarted=restarted_on is not None,
+        restarted_on=restarted_on,
     )
 
 
@@ -1726,6 +1796,7 @@ async def start_new_cycle(
     graduation_year: int,
     start_date: datetime.date,
     actor_user_id: int | None,
+    force: bool = False,
 ) -> SurveyScheduleItem | None:
     """Begin the NEXT campaign for a graduation year (#357) — the annual re-run.
 
@@ -1743,16 +1814,31 @@ async def start_new_cycle(
 
     Returns ``None`` when the year has no schedule to advance; the caller turns
     that into a 404. Callers MUST confirm with the user first — see
-    :func:`preview_new_cycle` for the counts that confirmation shows."""
+    :func:`preview_new_cycle` for the counts that confirmation shows.
+
+    api#736: the schedule row is locked (``FOR UPDATE``) so two concurrent
+    calls for the same year cannot both read cycle N and both advance; the
+    second waits, then sees the first's new cycle. A year whose current cycle
+    was started less than :data:`NEW_CYCLE_COOLDOWN_DAYS` ago raises
+    :class:`ConflictError` (409) unless ``force`` is set."""
     sched = (
         await session.execute(
-            select(SurveySchedule).where(
-                SurveySchedule.graduation_year == graduation_year
-            )
+            select(SurveySchedule)
+            .where(SurveySchedule.graduation_year == graduation_year)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if sched is None:
         return None
+
+    restarted_on = _recent_restart_date(await cycle_restarted_at(session, sched))
+    if restarted_on is not None and not force:
+        # Release the row lock; nothing was changed.
+        await session.rollback()
+        raise ConflictError(
+            f"Class of {graduation_year} already started a new cycle on "
+            f"{_format_day(restarted_on)}."
+        )
 
     # api#714: save the ending cycle's numbers FIRST, in this same transaction,
     # so the advance below cannot commit without them — the Progress counts are
@@ -1786,6 +1872,7 @@ async def start_new_cycle(
                 f"grad_year={graduation_year} "
                 f"cycle={previous_cycle}->{sched.cycle_seq} "
                 f"start_date={start_date.isoformat()}"
+                + (" forced=true" if restarted_on is not None else "")
             ),
         )
     )

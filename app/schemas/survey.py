@@ -565,6 +565,10 @@ class SurveyNewCycleRequest(BaseModel):
     and re-email against its log."""
 
     start_date: datetime.date
+    # api#736: a year whose current cycle was started less than 14 days ago is
+    # refused (409) unless this is true. Only the single-year button sends it,
+    # after the user explicitly confirms the restart; the bulk button never does.
+    force: bool = False
 
 
 class SurveyNewCyclePreview(BaseModel):
@@ -586,6 +590,12 @@ class SurveyNewCyclePreview(BaseModel):
     # How many of those already received the CURRENT cycle — i.e. the people who
     # would get a second email. This is the number that makes the ask concrete.
     previously_emailed: int
+    # api#736: the current cycle was itself started by "Start new cycle" less
+    # than 14 days ago — starting another would abandon its reminders and send
+    # everyone the first survey again. The bulk button skips these years.
+    already_restarted: bool = False
+    # The (Provo) day that cycle was started; null unless already_restarted.
+    restarted_on: datetime.date | None = None
 
 
 class SurveyScheduleItem(BaseModel):

@@ -236,10 +236,12 @@ def test_commit_update_changes_only_supplied_core_field():
         archived=False,
     )
     session = FakeUpdateSession(index_rows=index, alumni={1: existing})
-    # Only last_name is filled in; first_name is left blank.
+    # Only last_name is filled in; first_name is left blank. A changed last name
+    # with no first name trips the api#734 name guard, so this row is applied
+    # through the "Apply anyway" override (row 2 = first data row).
     csv = _csv_bytes(_row_values(byu_id="123456789", last_name="Smith"))
     rows, _ = import_csv.parse_and_map(csv)
-    result = _run(import_csv.commit_update(session, rows))
+    result = _run(import_csv.commit_update(session, rows, apply_anyway_rows={2}))
 
     assert result["updated"] == 1
     assert result["updated_ids"] == [1]
@@ -338,8 +340,8 @@ def test_commit_update_reports_per_row_outcomes():
     )
     session = FakeUpdateSession(index_rows=index, alumni={1: existing})
     csv = _csv_bytes(
-        # matched + changed
-        _row_values(byu_id="123456789", last_name="Smith"),
+        # matched + changed (same first name, so not a name mismatch)
+        _row_values(byu_id="123456789", first_name="Jane", last_name="Smith"),
         # unmatched
         _row_values(byu_id="888888888", last_name="Ghost"),
     )
@@ -554,7 +556,10 @@ def test_partial_file_previews_and_applies_only_the_supplied_column():
         {"field": "last_name", "section": "core", "old": "Doe", "new": "Smith"}
     ]
 
-    result = _run(import_csv.commit_update(session, rows))
+    # Last name changed with no first-name column: the api#734 name guard flags
+    # it, so apply through the override (row 2 = first data row).
+    assert preview["rows"][0]["name_mismatch"] is not None
+    result = _run(import_csv.commit_update(session, rows, apply_anyway_rows={2}))
     assert result["updated"] == 1
     assert existing.last_name == "Smith"
     # A column the file never carried is untouched, exactly like a blank cell.

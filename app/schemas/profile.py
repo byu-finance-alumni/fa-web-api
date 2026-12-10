@@ -26,7 +26,7 @@ from app.core.dropdowns import (
     validate_status_label,
     validate_tag,
 )
-from app.schemas.alumni import AlumniRead
+from app.schemas.alumni import AlumniRead, _has_control_chars
 from app.services.employment_display import employer_display
 
 
@@ -560,6 +560,70 @@ class EngagementHistoryItem(BaseModel):
     dates: list[datetime.date] = []
 
 
+# A custom engagement's label is the chip text, so it gets the interaction-type
+# length (varchar(100)) and the same blank / invisible-character rules as a name.
+CUSTOM_ENGAGEMENT_LABEL_MAX = 100
+CUSTOM_ENGAGEMENT_YEAR_MIN = 1900
+
+
+def _custom_engagement_year_max() -> int:
+    """Next year at the latest: an engagement can be logged for an upcoming
+    month, but not for one years away (a typo for this year)."""
+    return datetime.date.today().year + 1
+
+
+class CustomEngagementCreate(BaseModel):
+    """Add a custom engagement to an alum's Engagement history (api#744).
+
+    A free-text ``label`` (e.g. "Case competition host") plus the ``month``
+    (1-12) and ``year`` it happened. All three are required."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=CUSTOM_ENGAGEMENT_LABEL_MAX)
+    month: int = Field(ge=1, le=12)
+    year: int = Field(ge=CUSTOM_ENGAGEMENT_YEAR_MIN)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _label_clean(cls, value: object) -> object:
+        if isinstance(value, str):
+            # Collapse inner runs of whitespace so "Case  competition" and
+            # "Case competition" become one chip, then reject blank.
+            stripped = " ".join(value.split())
+            if not stripped:
+                raise ValueError("Engagement label cannot be blank.")
+            if _has_control_chars(stripped):
+                raise ValueError("Engagement label contains invalid characters.")
+            return stripped
+        return value
+
+    @field_validator("year")
+    @classmethod
+    def _year_not_far_future(cls, value: int) -> int:
+        limit = _custom_engagement_year_max()
+        if value > limit:
+            raise ValueError(f"Year must be {limit} or earlier.")
+        return value
+
+
+class CustomEngagementRead(_Orm):
+    """One custom engagement (api#744). The profile collapses rows with the
+    same label (case-insensitive) into one chip whose hover lists every
+    month/year.
+
+    ``can_delete`` is resolved for the CALLER: their own rows always, anyone's
+    with ``alumni.edit`` -- the same rule as deleting an interaction. The
+    author is never disclosed (no user id, no name)."""
+
+    custom_engagement_id: int
+    label: str
+    month: int
+    year: int
+    created_at: datetime.datetime
+    can_delete: bool = False
+
+
 class AuditEntryRead(_Orm):
     audit_log_id: int
     action_type: str
@@ -630,6 +694,11 @@ class ProfileRead(BaseModel):
     # "Engagement history" chips (api#715), derived from ALL of the alum's
     # interactions (not just the 50 returned above) and event attendance.
     engagement_history: list[EngagementHistoryItem] = []
+    # Staff-typed engagements (api#744), newest first. Shown in the same
+    # Engagement history row; the frontend merges same-label rows into one
+    # chip. Kept OUT of ``engagement_history`` so a client that predates them
+    # is unaffected.
+    custom_engagements: list[CustomEngagementRead] = []
     # Pay It Forward Fund roll-up (#403). Always present; a non-donor reads as
     # ``donation_count == 0`` with null amounts/date. Amounts are gated to
     # amount-viewers (full_access+) in the profile service.

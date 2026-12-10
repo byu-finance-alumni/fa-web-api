@@ -17,6 +17,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import data_rules
@@ -28,6 +29,7 @@ from app.models.alumni import Alumni
 from app.models.audit import AuditLog
 from app.models.contact import AlumniContactInfo
 from app.models.crm import Attachment, FollowUpTask, Interaction, Survey
+from app.models.custom_engagement import CustomEngagement
 from app.models.donation import Donation
 from app.models.employment import (
     CurrentEmployment,
@@ -55,6 +57,8 @@ from app.schemas.profile import (
     AuditEntryRead,
     ContactRead,
     CurrentCareerRead,
+    CustomEngagementCreate,
+    CustomEngagementRead,
     EducationCreate,
     EducationRead,
     EducationUpdate,
@@ -232,6 +236,149 @@ async def engagement_history(
         await _interaction_type_rows(session, alumni_id),
         [(name, day) for name, day in events],
     )
+
+
+# --- custom engagements (api#744) ---------------------------------------------
+
+
+def _custom_engagement_order():
+    """Newest first: year, then month, then most recently added."""
+    return (
+        CustomEngagement.year.desc(),
+        CustomEngagement.month.desc(),
+        CustomEngagement.custom_engagement_id.desc(),
+    )
+
+
+async def _custom_engagement_rows(
+    session: AsyncSession, alumni_id: int
+) -> list[CustomEngagement]:
+    """Every custom engagement on the alum, newest first.
+
+    Inside a SAVEPOINT so that, in the minutes between a code deploy and its
+    migration (see database/migrations/README.md), a missing table costs the
+    profile only these chips instead of the whole read."""
+    stmt = (
+        select(CustomEngagement)
+        .where(CustomEngagement.alumni_id == alumni_id)
+        .order_by(*_custom_engagement_order())
+    )
+    begin_nested = getattr(session, "begin_nested", None)
+    if begin_nested is None:  # test doubles without savepoints
+        return list((await session.scalars(stmt)).all())
+    try:
+        async with begin_nested():
+            return list((await session.scalars(stmt)).all())
+    except DBAPIError:
+        log.warning("custom_engagements unreadable; profile shows none")
+        return []
+
+
+def _custom_engagement_read(
+    row: CustomEngagement, *, actor_user_id: int | None, can_delete_others: bool
+) -> CustomEngagementRead:
+    own = actor_user_id is not None and row.created_by_user_id == actor_user_id
+    return CustomEngagementRead.model_validate(row).model_copy(
+        update={"can_delete": bool(can_delete_others or own)}
+    )
+
+
+def _custom_engagement_snapshot(row: CustomEngagement) -> str:
+    """Audit value for an add/delete: what the chip said and when."""
+    return f"label={row.label!r}; month={row.month}; year={row.year}"
+
+
+async def list_custom_engagements(
+    session: AsyncSession,
+    alumni_id: int,
+    *,
+    actor_user_id: int | None,
+    can_delete_others: bool,
+) -> list[CustomEngagementRead]:
+    """The alum's custom engagements, newest first. Archived alumni 404, like
+    the profile read."""
+    alumnus = await _require_alumni(session, alumni_id)
+    if alumnus.archived:
+        raise NotFoundError(f"Alumni {alumni_id} not found.")
+    rows = (
+        await session.scalars(
+            select(CustomEngagement)
+            .where(CustomEngagement.alumni_id == alumni_id)
+            .order_by(*_custom_engagement_order())
+        )
+    ).all()
+    return [
+        _custom_engagement_read(
+            r, actor_user_id=actor_user_id, can_delete_others=can_delete_others
+        )
+        for r in rows
+    ]
+
+
+async def add_custom_engagement(
+    session: AsyncSession,
+    alumni_id: int,
+    payload: CustomEngagementCreate,
+    actor_user_id: int | None,
+) -> CustomEngagementRead:
+    """Add a custom engagement (label + month/year) to the alum. Audited like
+    ``add_interaction``, with the row's content in the audit value."""
+    alumnus = await _require_alumni(session, alumni_id)
+    if alumnus.archived:
+        raise NotFoundError(f"Alumni {alumni_id} not found.")
+    row = CustomEngagement(
+        alumni_id=alumni_id,
+        label=payload.label,
+        month=payload.month,
+        year=payload.year,
+        created_by_user_id=actor_user_id,
+    )
+    session.add(row)
+    await session.flush()
+    _audit_alumni(
+        session,
+        actor_user_id,
+        "add_custom_engagement",
+        alumni_id,
+        field_name=_row_field("custom_engagement", row.custom_engagement_id),
+        new_value=_custom_engagement_snapshot(row),
+    )
+    await session.commit()
+    await session.refresh(row)
+    # The author may always remove what they just added.
+    return _custom_engagement_read(
+        row, actor_user_id=actor_user_id, can_delete_others=False
+    ).model_copy(update={"can_delete": True})
+
+
+async def delete_custom_engagement(
+    session: AsyncSession,
+    alumni_id: int,
+    custom_engagement_id: int,
+    actor_user_id: int | None,
+    can_delete_others: bool = False,
+) -> None:
+    """Delete a custom engagement. 404 if missing or on another alum; 403 when
+    it was added by someone else and the actor lacks ``alumni.edit`` (the
+    interaction rule). The content is snapshotted into the audit row first."""
+    row = await session.get(CustomEngagement, custom_engagement_id)
+    if row is None or row.alumni_id != alumni_id:
+        raise NotFoundError(f"Engagement {custom_engagement_id} not found.")
+    if not can_delete_others and (
+        actor_user_id is None or row.created_by_user_id != actor_user_id
+    ):
+        raise AuthorizationError("You can only delete engagements you added.")
+    snapshot = _custom_engagement_snapshot(row)
+    await session.delete(row)
+    _audit_alumni(
+        session,
+        actor_user_id,
+        "delete_custom_engagement",
+        alumni_id,
+        field_name=_row_field("custom_engagement", custom_engagement_id),
+        old_value=snapshot,
+    )
+    await session.commit()
 
 
 async def _pay_it_forward_summary(
@@ -552,6 +699,7 @@ async def get_profile(
     can_edit: bool = True,
     show_pay_it_forward_amounts: bool = True,
     actor_user_id: int | None = None,
+    can_delete_any_custom_engagement: bool = False,
 ) -> ProfileRead:
     """Assemble the full profile aggregate for one alumnus.
 
@@ -803,6 +951,10 @@ async def get_profile(
         session, alumni_id
     )
 
+    # Last read on purpose: it is the one that may hit a not-yet-migrated
+    # table, and its savepoint keeps that from touching anything loaded above.
+    custom_engagements = await _custom_engagement_rows(session, alumni_id)
+
     profile = ProfileRead(
         alumni=AlumniRead.model_validate(alumnus).model_copy(
             update={"profile_updated_by_name": profile_updated_by_name}
@@ -877,6 +1029,16 @@ async def get_profile(
             interaction_type_rows,
             [(ev.event_name, ev.event_date) for ev, _status in event_rows],
         ),
+        # Staff-typed engagements (api#744). Same audience as the derived chips
+        # above: a short label + month/year, no notes and no author.
+        custom_engagements=[
+            _custom_engagement_read(
+                row,
+                actor_user_id=actor_user_id,
+                can_delete_others=can_delete_any_custom_engagement,
+            )
+            for row in custom_engagements
+        ],
         audit=[
             AuditEntryRead.model_validate(a).model_copy(
                 # Prefer the snapshotted actor NAME (survives the actor's

@@ -53,6 +53,7 @@ from app.schemas.alumni import (
 from app.schemas.profile import (
     AttachmentRead,
     AuditEntryRead,
+    ConferenceAttendedRead,
     ContactRead,
     CurrentCareerRead,
     EducationCreate,
@@ -123,6 +124,29 @@ def _event_chip_label(name: str, event_date: datetime.date | None) -> str:
     if re.search(rf"\b{year}\b", name):
         return name
     return f"{name} {year}"
+
+
+def is_conference_event(event_type: str | None, event_name: str | None) -> bool:
+    """Is this event a conference? (api#741) Its type or name says so; the
+    conference imports create their events with type "Conference"."""
+    return any("conference" in (v or "").casefold() for v in (event_type, event_name))
+
+
+def conference_list(
+    event_rows: Iterable[
+        tuple[int, str | None, str | None, datetime.date | None]
+    ],
+) -> list[ConferenceAttendedRead]:
+    """The profile's "Conferences" list from ``(event_id, event_name,
+    event_type, event_date)`` attendance rows: conferences only, one line per
+    attendance (never de-duplicated), newest first with undated last."""
+    items = [
+        ConferenceAttendedRead(event_id=eid, event_name=name, event_date=day)
+        for eid, name, etype, day in event_rows
+        if name and is_conference_event(etype, name)
+    ]
+    items.sort(key=lambda c: c.event_date or datetime.date.min, reverse=True)
+    return items
 
 
 def build_engagement_history(
@@ -870,6 +894,9 @@ async def get_profile(
             )
             for ev, status in event_rows
         ],
+        conferences=conference_list(
+            [(ev.event_id, ev.event_name, ev.event_type, ev.event_date) for ev, _s in event_rows]
+        ),
         # Same caller, same data as `interactions` + `events` above (type, date,
         # event name): visible to every role that can read the profile, and
         # untouched by the view_only minimization because it holds no notes.

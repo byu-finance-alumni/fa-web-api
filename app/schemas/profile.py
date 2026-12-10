@@ -529,6 +529,19 @@ class EventAttendedRead(_Orm):
     attendance_status: str | None = None
 
 
+class ConferenceAttendedRead(BaseModel):
+    """One line of the profile's "Conferences" list (api#741 / api#742).
+
+    One entry per conference ATTENDANCE row, never collapsed: two different
+    conference events that share a name and date are two lines. A conference
+    is an attended event whose type or name contains "conference" (the
+    conference imports create their events with type "Conference")."""
+
+    event_id: int
+    event_name: str
+    event_date: datetime.date | None = None
+
+
 class EngagementHistoryItem(BaseModel):
     """One chip in the profile's "Engagement history" row (api#715).
 
@@ -611,6 +624,9 @@ class ProfileRead(BaseModel):
     tasks: list[TaskRead] = []
     attachments: list[AttachmentRead] = []
     events: list[EventAttendedRead] = []
+    # "Conferences" list (api#741): the conference subset of ``events``, one
+    # line per attendance, repeats kept.
+    conferences: list[ConferenceAttendedRead] = []
     # "Engagement history" chips (api#715), derived from ALL of the alum's
     # interactions (not just the 50 returned above) and event attendance.
     engagement_history: list[EngagementHistoryItem] = []

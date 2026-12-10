@@ -540,7 +540,7 @@ def test_the_staff_email_is_plain_friendly_and_pii_free(monkeypatch, mail_ready)
     blob = " ".join([mail["subject"], mail["html"], mail["text"]])
 
     assert mail["subject"] == "3 new job links from alumni to review"
-    assert "2 internships and 1 full-time job" in mail["text"]
+    assert "2 internships and 1 job" in mail["text"]
     assert "5 links are waiting for review" in mail["text"]
     assert "https://finance.alumni.byu.edu/links?status=pending" in mail["text"]
     # Not engineer wording.
@@ -558,7 +558,7 @@ def test_the_staff_email_reads_right_for_one_posting():
         link_ids=[4], role_types=["both"], pending_total=1
     )
     assert subject == "1 new job link from alumni to review"
-    assert "(1 internship or full-time role)" in text
+    assert "(1 job or internship)" in text
     assert "1 link is waiting for review in total." in text
 
 

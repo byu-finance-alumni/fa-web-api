@@ -92,6 +92,9 @@ HISTORY_ACTIONS: frozenset[str] = frozenset(
         "add_interaction",
         "update_interaction",
         "delete_interaction",
+        # Custom engagements (api#744): the Engagement history chips staff type.
+        "add_custom_engagement",
+        "delete_custom_engagement",
         "add_task",
         "complete_task",
         "reopen_task",
@@ -153,7 +156,11 @@ for _c in CATALOG:
     _LABELS.setdefault(_key, _c.label)
 del _c, _key
 
-_ROW_KINDS = {"employment": "Past role", "education": "Education"}
+_ROW_KINDS = {
+    "employment": "Past role",
+    "education": "Education",
+    "custom_engagement": "Engagement",
+}
 _ROW_FIELD = re.compile(r"^(?P<kind>[a-z_]+)\[(?P<id>\d+)\](?:\.(?P<field>\w+))?$")
 
 

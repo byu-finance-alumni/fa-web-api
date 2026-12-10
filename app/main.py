@@ -22,6 +22,7 @@ from app.api.routes import (
     alumni_history,
     audit,
     auth,
+    conference_import,
     dashboard,
     donations,
     engineer,
@@ -249,6 +250,7 @@ app.include_router(admin.router)
 app.include_router(engineer.router)
 app.include_router(engineer.admin_router)
 app.include_router(events.router)
+app.include_router(conference_import.router)
 app.include_router(nettreks.router)
 app.include_router(outreach.router)
 app.include_router(donations.router)

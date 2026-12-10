@@ -524,6 +524,26 @@ CREATE TABLE interactions (
     CONSTRAINT fk_interactions_user_id FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE SET NULL
 );
 
+-- Staff-typed engagements on the profile's "Engagement history" row (api#744):
+-- a free-text label plus a month and year. Same label on several rows shows as
+-- one chip. See migrations/2026-12-10_custom_engagements.sql.
+CREATE TABLE custom_engagements (
+    custom_engagement_id  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    alumni_id             bigint NOT NULL,
+    label                 varchar(100) NOT NULL,
+    month                 smallint NOT NULL,
+    year                  smallint NOT NULL,
+    created_by_user_id    bigint,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_custom_engagements_label CHECK (btrim(label) <> ''),
+    CONSTRAINT ck_custom_engagements_month CHECK (month BETWEEN 1 AND 12),
+    CONSTRAINT ck_custom_engagements_year CHECK (year BETWEEN 1900 AND 2100),
+    CONSTRAINT fk_custom_engagements_alumni_id FOREIGN KEY (alumni_id) REFERENCES alumni (alumni_id) ON DELETE CASCADE,
+    CONSTRAINT fk_custom_engagements_created_by FOREIGN KEY (created_by_user_id) REFERENCES users (user_id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_engagements_alumni_id ON custom_engagements (alumni_id);
+
 CREATE TABLE follow_up_tasks (
     follow_up_task_id  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     alumni_id          bigint NOT NULL,

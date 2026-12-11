@@ -447,8 +447,9 @@ def test_friend_parse_requires_name_and_conference_columns_only():
 # --- Friends: evaluate + commit ---------------------------------------------------
 
 
-def _friend(alumni_id, first, last, emails=(), phone=""):
+def _friend(alumni_id, first, last, emails=(), phone="", linkedin=""):
     return {
+        "linkedin_key": ic._linkedin_key(linkedin),
         "alumni_id": alumni_id,
         "first_name": first,
         "preferred_first_name": None,
@@ -484,6 +485,30 @@ async def test_friend_matches_on_full_name_plus_email_or_phone(db):
     ]
     assert out[0]["friend_id"] == "FRIEND-00041"
     assert out[1]["friend_alumni_id"] == 42
+
+
+@pytest.mark.anyio
+async def test_friend_matches_on_full_name_plus_linkedin(db):
+    """A LinkedIn-only friend must match on re-import, not be created twice."""
+    db.friends = [
+        _friend(44, "Lin", "Kay", linkedin="https://www.linkedin.com/in/lin-kay/"),
+    ]
+    head = "First name,Last name,LinkedIn URL,Conference\n"
+    rows, _, _ = ic.parse_friends(
+        _b(
+            head
+            + f"Lin,Kay,http://linkedin.com/in/Lin-Kay?trk=x,{RE}\n"  # name + LinkedIn -> match
+            + f"Lin,Kay,https://www.linkedin.com/in/someone-else,{RE}\n"  # other URL -> new
+            + f"Ned,Kay,https://www.linkedin.com/in/lin-kay,{RE}\n"  # URL only -> new
+        )
+    )
+    report = await ic.evaluate_friends(_Session(), rows)
+    assert [r["status"] for r in report["rows"]] == [
+        "existing_friend",
+        "new_friend",
+        "new_friend",
+    ]
+    assert report["rows"][0]["friend_alumni_id"] == 44
 
 
 @pytest.mark.anyio

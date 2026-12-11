@@ -42,7 +42,7 @@ Required per row: first name, last name, at least one contact method (personal
 email, work email, phone or LinkedIn URL) and a Conference. A row is the SAME
 friend as an existing one (``is_alumni = false``, not archived) when the full
 name matches (first name may match the stored first OR preferred first name)
-AND an email or the phone matches; otherwise a new friend is created through
+AND an email, the phone or the LinkedIn URL matches; otherwise a new friend is created through
 the shared ``create_alumni`` path. A row whose email belongs to a real ALUMNUS
 is never turned into a friend (``existing_alumnus``, the #538 guard). Two rows
 in one file for the same new person create ONE friend.
@@ -53,6 +53,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import re
 from collections.abc import Iterable
 
 from pydantic import ValidationError
@@ -343,6 +344,7 @@ async def load_friend_candidates(
                 AlumniContactInfo.personal_email,
                 AlumniContactInfo.work_email,
                 AlumniContactInfo.phone,
+                Alumni.linkedin_url,
             )
             .outerjoin(AlumniContactInfo, AlumniContactInfo.alumni_id == Alumni.alumni_id)
             .where(
@@ -362,8 +364,9 @@ async def load_friend_candidates(
             "last_name": last,
             "emails": {e for e in (_norm_email(personal), _norm_email(work)) if e},
             "phone_key": import_csv._phone_key(phone or ""),
+            "linkedin_key": _linkedin_key(linkedin),
         }
-        for alumni_id, first, preferred, last, personal, work, phone in rows
+        for alumni_id, first, preferred, last, personal, work, phone, linkedin in rows
     ]
 
 
@@ -837,6 +840,7 @@ def parse_friends(
                 "linkedin_url": payload.get("linkedin_url"),
                 "emails": emails,
                 "phone_key": import_csv._phone_key(str(contact.get("phone") or "")),
+                "linkedin_key": _linkedin_key(payload.get("linkedin_url")),
                 "conference": conference,
                 "conference_key": conference_key(conference) if not conf_error else "",
                 "payload": payload,
@@ -846,15 +850,34 @@ def parse_friends(
     return rows, [], ignored
 
 
+def _linkedin_key(url: object) -> str:
+    """A LinkedIn URL reduced to compare equal across http/https, www, case,
+    query strings and a trailing slash. Empty when there is no URL."""
+    text = str(url or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"^[a-z]+://", "", text)
+    text = re.sub(r"^www\.", "", text)
+    text = re.split(r"[?#]", text, maxsplit=1)[0]
+    return text.rstrip("/")
+
+
 def _same_person(
-    row: dict, first_keys: set[str], last_key: str, emails: set[str], phone_key: str
+    row: dict,
+    first_keys: set[str],
+    last_key: str,
+    emails: set[str],
+    phone_key: str,
+    linkedin_key: str = "",
 ) -> bool:
-    """Full name + (a shared email OR the same phone)."""
+    """Full name + (a shared email OR the same phone OR the same LinkedIn)."""
     if _norm_name(row["last_name"]) != last_key:
         return False
     if _norm_name(row["first_name"]) not in first_keys:
         return False
     if emails & set(row["emails"]):
+        return True
+    if row.get("linkedin_key") and row["linkedin_key"] == linkedin_key:
         return True
     return bool(row["phone_key"]) and row["phone_key"] == phone_key
 
@@ -922,6 +945,7 @@ async def evaluate_friends(session: AsyncSession, rows: list[dict]) -> dict:
                     _norm_name(c["last_name"]),
                     c["emails"],
                     c["phone_key"],
+                    c["linkedin_key"],
                 )
             ),
             None,
@@ -944,6 +968,7 @@ async def evaluate_friends(session: AsyncSession, rows: list[dict]) -> dict:
                         _norm_name(p["last_name"]),
                         set(p["emails"]),
                         p["phone_key"],
+                        p["linkedin_key"],
                     )
                 ),
                 None,
@@ -1082,7 +1107,7 @@ async def commit_friends(
                 event_id = await _event_for(r)
                 if status == "existing_friend":
                     friend_pk = r["friend_alumni_id"]
-                    how = f"existing friend {r['friend_id']} matched on name + email/phone"
+                    how = f"existing friend {r['friend_id']} matched on name + email/phone/LinkedIn"
                     out_status = "linked"
                 elif source_row is not None:
                     friend_pk = made[source_row]

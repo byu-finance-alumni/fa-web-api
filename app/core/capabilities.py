@@ -328,8 +328,9 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         code=Capability.LINKS_DELETE,
         label="Delete opportunity links",
         description=(
-            "Permanently remove internship and job links from the Links tab — "
-            "one at a time, or several selected together. This cannot be undone: "
+            "Permanently remove job and internship links from the Job and "
+            "Internship Links page — one at a time, or several selected together. "
+            "This cannot be undone: "
             "the link is gone from the list and only a record of the deletion "
             "remains. To take a link out of circulation reversibly, reject it "
             "instead, which \"Manage surveys\" covers along with approving, "

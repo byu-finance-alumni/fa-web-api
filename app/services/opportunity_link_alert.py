@@ -327,13 +327,13 @@ def render_digest(
 #: through here; an unknown value falls back to a neutral noun.
 _ROLE_WORDS: dict[str, tuple[str, str]] = {
     "internship": ("internship", "internships"),
-    "full_time": ("full-time job", "full-time jobs"),
-    "both": ("internship or full-time role", "internship or full-time roles"),
+    "full_time": ("job", "jobs"),
+    "both": ("job or internship", "jobs or internships"),
 }
 
 
 def _friendly_roles(role_types: list[str]) -> str:
-    """``2 internships and 1 full-time job`` — counts per role type, stable order."""
+    """``2 internships and 1 job`` — counts per role type, stable order."""
     seen: dict[str, int] = {}
     for value in role_types:
         seen[value] = seen.get(value, 0) + 1

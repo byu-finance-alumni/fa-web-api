@@ -107,6 +107,8 @@ from app.schemas.imports import (
     HeadshotBulkUploadUrls,
 )
 from app.schemas.profile import (
+    CustomEngagementCreate,
+    CustomEngagementRead,
     EducationCreate,
     EducationRead,
     EducationUpdate,
@@ -2398,6 +2400,9 @@ async def get_alumni_profile(
         can_edit=user.can_edit_alumni,
         show_pay_it_forward_amounts=show_amounts,
         actor_user_id=user.user_id,
+        # Which custom engagements (api#744) the caller may remove: the same
+        # rule as deleting an interaction.
+        can_delete_any_custom_engagement=_can_edit_any_interaction(config, user),
     )
 
 
@@ -2531,6 +2536,74 @@ async def delete_interaction(
         interaction_id,
         actor_user_id=user.user_id,
         can_edit_others=_can_edit_any_interaction(config, user),
+    )
+
+
+@router.get(
+    "/{alumni_id}/custom-engagements",
+    response_model=list[CustomEngagementRead],
+)
+async def list_custom_engagements(
+    alumni_id: IdPath,
+    user: BrowseReadRateLimit,
+    config: PermissionConfig,
+    session: SessionDep,
+) -> list[CustomEngagementRead]:
+    """The alum's custom engagements (api#744), newest first. Any role that
+    can read the profile; the profile payload carries the same list as
+    ``custom_engagements``. ``can_delete`` is resolved for the caller."""
+    return await profile_service.list_custom_engagements(
+        session,
+        alumni_id,
+        actor_user_id=user.user_id,
+        can_delete_others=_can_edit_any_interaction(config, user),
+    )
+
+
+@router.post(
+    "/{alumni_id}/custom-engagements",
+    response_model=CustomEngagementRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_custom_engagement(
+    alumni_id: IdPath,
+    payload: CustomEngagementCreate,
+    user: InteractionWriteRateLimit,
+    session: SessionDep,
+) -> CustomEngagementRead:
+    """Add a custom engagement -- a free-text label plus month and year -- to
+    the alum's Engagement history (api#744).
+
+    Same gate (and the same write throttle) as logging an interaction:
+    ``interactions.create``, held by every role by default, professors
+    included. Audited as ``add_custom_engagement``."""
+    return await profile_service.add_custom_engagement(
+        session, alumni_id, payload, actor_user_id=user.user_id
+    )
+
+
+@router.delete(
+    "/{alumni_id}/custom-engagements/{custom_engagement_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_custom_engagement(
+    alumni_id: IdPath,
+    custom_engagement_id: IdPath,
+    user: InteractionWriteRateLimit,
+    config: PermissionConfig,
+    session: SessionDep,
+) -> None:
+    """Remove a custom engagement (api#744). 404 if missing or on another alum.
+
+    Same rule as deleting an interaction: ``interactions.create`` to reach it,
+    plus ``alumni.edit`` to remove one somebody else added. Audited as
+    ``delete_custom_engagement`` with what the chip said."""
+    await profile_service.delete_custom_engagement(
+        session,
+        alumni_id,
+        custom_engagement_id,
+        actor_user_id=user.user_id,
+        can_delete_others=_can_edit_any_interaction(config, user),
     )
 
 

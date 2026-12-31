@@ -50,7 +50,7 @@ class UserContext(BaseModel):
     capabilities: list[str] = []
     # True while the user is on an admin-issued temp password and must set their
     # own (the frontend gates them into a set-password screen). Reflects the
-    # CURRENT authenticated user's flag; cleared via POST /auth/password/complete.
+    # CURRENT authenticated user's flag; cleared via POST /auth/password/change.
     must_change_password: bool = False
     # Single-active-session (#147). ``session_id`` is THIS request's token
     # session (from the JWT); ``active_session_id`` is the account's current

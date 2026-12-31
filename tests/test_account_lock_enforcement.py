@@ -25,6 +25,7 @@ user lookup, so the real resolver chain runs.
 """
 
 import asyncio
+import contextlib
 import datetime
 import uuid
 from types import SimpleNamespace
@@ -95,8 +96,12 @@ class _Session:
             return None
         return self.user
 
-    async def execute(self, stmt):
+    async def execute(self, stmt, params=None):
         self.executed.append(stmt)
+        return SimpleNamespace(all=lambda: [])
+
+    def begin_nested(self):
+        return contextlib.nullcontext()
 
     def add(self, obj):
         self.added.append(obj)

@@ -22,6 +22,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -32,7 +33,12 @@ from app.api.dependencies.auth import (
 )
 from app.api.params import IdPath
 from app.core.database import get_session
-from app.core.errors import ConflictError, InvalidRequestError, NotFoundError
+from app.core.errors import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    ServiceError,
+)
 from app.core.rate_limit import (
     AlertTemplateRateLimit,
     AssignRoleRateLimit,
@@ -47,7 +53,6 @@ from app.core.roles import ROLE_LABELS, ROLE_ORDER, RoleName
 from app.core.security import AuthorizationError
 from app.models.audit import AuditLog
 from app.models.engineer_action import EngineerActionLog
-from app.models.login_attempt import LoginAttempt
 from app.models.login_event import LoginEvent
 from app.models.login_failure import LoginFailure
 from app.models.user import Role, User, UserRole
@@ -84,6 +89,11 @@ _TEMP_PW_ALPHABET = (
     "ABCDEFGHJKLMNPQRSTUVWXYZ" "abcdefghijkmnopqrstuvwxyz" "23456789" "!@#$%^&*?-_"
 )
 _TEMP_PW_LENGTH = 20
+
+
+# How far ``active_session_at`` is set back after a password reset that ended every
+# Supabase session. See reset_password.
+_SESSION_CLOCK_LEEWAY = datetime.timedelta(seconds=60)
 
 
 def _generate_temp_password() -> str:
@@ -2007,6 +2017,8 @@ async def delete_user(
             old_value=email,
         )
     )
+    # The counter has no FK to users, so its rows are cleared explicitly.
+    await login_lockout.clear_attempts(session, email)
     await session.delete(user)  # cascades user_roles; SET NULL on every other ref
     await session.commit()
 
@@ -2164,10 +2176,17 @@ async def reset_password(
       2. Generate a CSPRNG temp password and set it on the Supabase auth user via
          the Admin API (server-side, service-role key). A non-2xx / transport
          failure raises ServiceError (502) WITHOUT leaking the upstream response.
-      3. On success, clear any hard lock (``locked_at`` / ``locked_reason``) and
-         delete the rolling ``login_attempts`` row for that email, so the user can
-         log in again immediately.
-      4. Audit the action (``reset_password``; actor = the super_admin, entity =
+      3. On success, end the target's existing sessions: delete the Supabase
+         sessions and stamp ``active_session_id`` with a never-matching sentinel
+         (both halves, as in ``revoke_user_sessions``), so a token issued before
+         the reset can no longer be used here — including to choose the new
+         password through ``POST /auth/password/change``. Signing in with the
+         temp password claims a fresh session as usual. Skipped when the actor
+         resets their own password.
+      4. Clear any hard lock (``locked_at`` / ``locked_reason``) and delete the
+         ``login_attempts`` rows for that email, so the user can log in again
+         immediately.
+      5. Audit the action (``reset_password``; actor = the super_admin, entity =
          target user). The password is NEVER logged, audited, or returned in any
          channel other than this one-time response body.
 
@@ -2183,20 +2202,51 @@ async def reset_password(
     # touching our DB, so we never clear a lock for a reset that didn't happen.
     await set_user_password(user.auth_user_id, temp_password)
 
+    # End the target's sessions. The password has ALREADY changed, so a failed
+    # delete must not fail the request: the caller would never see the only
+    # working password. The delete runs in a SAVEPOINT, so its failure leaves the
+    # rest of this transaction usable, and it runs before ``user`` is modified,
+    # so rolling back to the savepoint expires nothing. The sentinel below is
+    # stamped either way and is enough on its own to refuse the old sessions on
+    # this API: they do not match it, and being older than ``active_session_at``
+    # they cannot claim the account back through POST /auth/login.
+    # Someone resetting their OWN password keeps their session: ending it would
+    # close the page before they could copy the temp password shown once here.
+    if user.user_id != actor.user_id:
+        now = datetime.datetime.now(datetime.UTC)
+        try:
+            async with session.begin_nested():
+                await auth_sessions.delete_supabase_sessions_for_user(
+                    session, user.auth_user_id
+                )
+            # POST /auth/login only accepts a session created at or after
+            # ``active_session_at``, and Supabase stamps that creation time from its
+            # own clock. With every older session gone there is nothing left for the
+            # timestamp to hold back, so allow for that clock running behind ours.
+            active_session_at = now - _SESSION_CLOCK_LEEWAY
+        except (ServiceError, SQLAlchemyError):
+            logger.error(
+                "Reset for user %s: the Supabase sessions could not be deleted. "
+                "They are refused by this API but still exist; revoke them from the "
+                "engineer Sessions screen.",
+                user_id,
+            )
+            # Older sessions survive, so the timestamp must exclude all of them.
+            active_session_at = now
+        user.active_session_id = auth_sessions.new_sentinel()
+        user.active_session_at = active_session_at
+
     # An expired lock was no longer refusing the account; audit it as active.
     was_locked = login_lockout.is_lock_active(user.locked_at)
     user.locked_at = None
     user.locked_reason = None
     # The user is now on a temp password — force them to set their own on next
-    # login (cleared via POST /auth/password/complete).
+    # login (cleared via POST /auth/password/change).
     user.must_change_password = True
 
-    # Drop the rolling failed-login counter for this email so a prior cooldown
-    # doesn't immediately re-block the freshly-reset user. Match the throttle's
-    # case-insensitive keying (lowercased email).
-    await session.execute(
-        delete(LoginAttempt).where(LoginAttempt.email_lc == user.email.lower())
-    )
+    # Drop the rolling failed-login counters for this email (every source
+    # address) so a prior cooldown doesn't re-block the freshly-reset user.
+    await login_lockout.clear_attempts(session, user.email)
 
     session.add(
         AuditLog(
@@ -2285,7 +2335,7 @@ async def create_user(
             last_name=payload.last_name,
             active=True,
             # New users start on a one-time temp password and must set their own
-            # on first login (cleared via POST /auth/password/complete).
+            # on first login (cleared via POST /auth/password/change).
             must_change_password=True,
         )
         session.add(user)

@@ -47,7 +47,7 @@ class User(TimestampMixin, Base):
     )
     # Force a password change on next login. Set true when an account is created
     # with a temp password or when a super_admin resets a password; the user
-    # clears it via POST /auth/password/complete after setting their own
+    # clears it via POST /auth/password/change after setting their own
     # password client-side (see app/api/routes/auth.py). Authoritative for the
     # frontend's force-change gate — never a JWT claim.
     must_change_password: Mapped[bool] = mapped_column(

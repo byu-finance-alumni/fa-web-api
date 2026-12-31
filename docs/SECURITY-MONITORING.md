@@ -14,7 +14,8 @@ SIEM log drain; those are deferred (see [§4](#4-deferred-future-work)).
   login and a prod sign-in land in the same tables.
 - **Controls being monitored:**
   - Pre-login lockout (`app/services/login_lockout.py`): soft **cooldown at 10**
-    failed attempts / 60-min window (any email, 5-min auto-clear). The 24h **hard
+    failed attempts / 60-min window, counted per email + source address (any
+    email, 5-min auto-clear). The 24h **hard
     lock** (`users.locked_at` / `locked_reason`) is no longer armed by failed
     sign-ins (BT-1103-1); existing locks are still enforced until they expire or
     a super_admin reset clears them. Counter state in `login_attempts`.
@@ -61,7 +62,7 @@ notify the super_admin.
 
 **A1. Active cooldowns / near-lock accounts**
 ```sql
-SELECT email_lc, failed_count, first_failed_at, last_failed_at, cooldown_until
+SELECT email_lc, ip_address, failed_count, first_failed_at, last_failed_at, cooldown_until
 FROM login_attempts
 WHERE last_failed_at >= now() - interval '24 hours'
 ORDER BY failed_count DESC, last_failed_at DESC;

@@ -29,6 +29,10 @@ records. Jake's decision (2026-09-16), "email + visible friend id":
     alumnus's id) so the wizard can tell staff to match the row instead. The
     matcher's email tier normally catches this before the reviewer ever reaches
     "create a friend"; this is the belt for those braces.
+  * The surname lookup behind that fallback compares surnames in PYTHON
+    (:func:`load_friend_ids_by_surname`), never as raw SQL text: a stored
+    "O'Brien" or "Nuñez" equals none of the file's normalised keys, so a SQL
+    equality test misses the person and a duplicate is created.
   * Both lookups skip ``archived`` rows, the same pool the matcher proposes
     from and the approve route accepts. Re-creating an archived friend is
     therefore possible and intentional -- attaching an archived record to an
@@ -68,6 +72,7 @@ the friend record to be archived by hand.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from sqlalchemy import or_, select
@@ -80,15 +85,63 @@ from app.models.event import EventAttendance
 from app.services.attendee_match import (
     _norm_col,
     _norm_email,
+    _norm_name,
     friend_identity_key,
     surname_keys,
 )
 
-# Bounds on the batched lookups so a hostile file cannot turn one request into
-# a table scan's worth of rows in Python. A friends leg is capped at
+# Bound on the batched EMAIL lookup so a hostile file cannot turn one request
+# into a table scan's worth of rows in Python. A friends leg is capped at
 # ``MAX_FRIENDS_PER_REQUEST`` rows (100) upstream, each with at most two
-# emails, so these are generous.
+# emails, so this is generous. The surname lookup has no such bound on purpose:
+# a match cut off by a limit is a duplicate person.
 _MAX_LOOKUP_ROWS = 2000
+
+# Ids per ``IN (...)`` (asyncpg allows 32,767 bind parameters per statement).
+_ID_CHUNK = 10_000
+
+
+def _surname_match_keys(value: object) -> set[str]:
+    """``surname_keys`` plus the whole normalised surname, so one it yields no
+    key for (a single letter, or one that reads as a suffix) still finds itself."""
+    return (surname_keys(value) | {_norm_name(value)}) - {""}
+
+
+def ids_sharing_a_surname(
+    stored: Iterable[tuple[int, str | None]], last_names: Iterable[str | None]
+) -> list[int]:
+    """The ids in ``stored`` (``(alumni_id, last_name)`` pairs) whose surname
+    shares a key with one of ``last_names``, both sides normalised the same way.
+    Order is kept. This only picks CANDIDATES; the caller decides identity."""
+    wanted = {key for name in last_names for key in _surname_match_keys(name)}
+    if not wanted:
+        return []
+    return [pk for pk, last in stored if wanted & _surname_match_keys(last)]
+
+
+async def load_friend_ids_by_surname(
+    session: AsyncSession, last_names: Iterable[str | None]
+) -> list[int]:
+    """Ids (oldest first) of every live FRIEND whose surname shares a key with
+    one of ``last_names``. Reads id + surname of all live friends, a small
+    table, and deliberately has no row limit."""
+    names = {name for name in last_names if _surname_match_keys(name)}
+    if not names:
+        return []
+    stored = (
+        await session.execute(
+            select(Alumni.alumni_id, Alumni.last_name)
+            .where(Alumni.archived.is_(False), Alumni.is_alumni.is_(False))
+            .order_by(Alumni.alumni_id.asc())
+        )
+    ).all()
+    return ids_sharing_a_surname(stored, names)
+
+
+def id_chunks(ids: list[int]) -> Iterator[list[int]]:
+    """``ids`` in order, in slices small enough for one ``IN (...)``."""
+    for start in range(0, len(ids), _ID_CHUNK):
+        yield ids[start : start + _ID_CHUNK]
 
 
 @dataclass(frozen=True)
@@ -105,7 +158,7 @@ class FriendDecision:
 @dataclass
 class FriendIndex:
     """Everything the friends route needs to decide every chosen row without a
-    per-row query: built by :func:`build_friend_index` in at most THREE batched
+    per-row query: built by :func:`build_friend_index` in a few batched
     SELECTs, then consulted (and extended) in Python as rows are created.
     """
 
@@ -168,7 +221,7 @@ class FriendIndex:
 
 async def build_friend_index(session: AsyncSession, event_id: int, rows: list[dict]) -> FriendIndex:
     """Load the roster, the email owners and the name-key friends for ``rows``
-    in at most three batched queries (never one per row)."""
+    in a fixed handful of batched queries (never one per row)."""
     index = FriendIndex()
 
     roster = (
@@ -222,10 +275,10 @@ async def build_friend_index(session: AsyncSession, event_id: int, rows: list[di
                     if alumni_id not in ids:
                         ids.append(alumni_id)
 
-    surnames = sorted(
-        {key for r in rows if not r.get("emails") for key in surname_keys(r.get("last_name"))}
+    friend_ids = await load_friend_ids_by_surname(
+        session, [r.get("last_name") for r in rows if not r.get("emails")]
     )
-    if surnames:
+    for ids in id_chunks(friend_ids):
         friends = (
             await session.execute(
                 select(
@@ -239,10 +292,9 @@ async def build_friend_index(session: AsyncSession, event_id: int, rows: list[di
                 .where(
                     Alumni.archived.is_(False),
                     Alumni.is_alumni.is_(False),
-                    _norm_col(Alumni.last_name).in_(surnames),
+                    Alumni.alumni_id.in_(ids),
                 )
                 .order_by(Alumni.alumni_id.asc())
-                .limit(_MAX_LOOKUP_ROWS)
             )
         ).all()
         for alumni_id, first, preferred, last, employer in friends:

@@ -7,6 +7,7 @@ the Supabase Admin API call mocked — that a success clears the lock, drops the
 login_attempts row, audits the action, and returns a one-time temp password.
 """
 
+import contextlib
 import datetime
 import uuid
 from types import SimpleNamespace
@@ -59,13 +60,13 @@ class _ThrottleSession:
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts[obj.email_lc] = obj
+            self.attempts[(obj.email_lc, obj.ip_address)] = obj
 
     async def delete(self, obj):
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts.pop(obj.email_lc, None)
+            self.attempts.pop((obj.email_lc, obj.ip_address), None)
 
     async def execute(self, stmt):
         self.executed.append(stmt)
@@ -152,7 +153,7 @@ def test_record_success_does_not_clear_existing_cooldown(throttle_client):
             "/auth/login/record", json={"email": "x@byu.edu", "success": False}
         )
     assert session.attempts  # a cooldown row exists
-    row_before = session.attempts["x@byu.edu"]
+    row_before = session.attempts[("x@byu.edu", "")]
     commits_before = session.commits
 
     # A "success" claim from the unauthenticated caller returns ok but leaves
@@ -167,7 +168,7 @@ def test_record_success_does_not_clear_existing_cooldown(throttle_client):
         "retry_after_seconds": None,
     }
     # The cooldown row is untouched.
-    assert session.attempts.get("x@byu.edu") is row_before
+    assert session.attempts.get(("x@byu.edu", "")) is row_before
     assert session.commits == commits_before
 
     # And the cooldown is still in force on a subsequent precheck.
@@ -217,8 +218,12 @@ class _ResetSession:
     def add(self, obj):
         self.added.append(obj)
 
-    async def execute(self, stmt):
+    async def execute(self, stmt, params=None):
         self.executed.append(stmt)
+        return SimpleNamespace(all=lambda: [])
+
+    def begin_nested(self):
+        return contextlib.nullcontext()
 
     async def commit(self):
         self.commits += 1
@@ -291,8 +296,14 @@ def test_reset_password_clears_lock_and_audits(monkeypatch):
     assert calls[0][0] == _uuid.UUID("22222222-2222-2222-2222-222222222222")
     assert calls[0][1] == body["temp_password"]
 
-    # The login_attempts row delete was issued.
-    assert len(session.executed) == 1
+    # The Supabase sessions were deleted, then the login_attempts rows.
+    assert [str(stmt).split(" WHERE")[0].split("\n")[0].strip() for stmt in session.executed] == [
+        "DELETE FROM auth.sessions",
+        "DELETE FROM login_attempts",
+    ]
+    # And the account's active session no longer matches any real one.
+    assert user.active_session_id.startswith("revoked:")
+    assert user.active_session_at is not None
 
     # An audit row was written by the super_admin actor against the target user.
     audit = next(a for a in session.added if type(a).__name__ == "AuditLog")

@@ -1127,7 +1127,7 @@ async def create_attendee_friends(
 
     # Identity + idempotency for the friends leg (#538). A friend record carries
     # no Net ID or BYU ID, so create_alumni's exact-id duplicate blocker cannot
-    # see one. The index resolves every chosen row in at most three batched
+    # see one. The index resolves every chosen row in a few batched
     # queries: this event's roster (re-posting the same file after a partial
     # success must not create a SECOND Jane Doe), the owners of every email in
     # the file (a friend anywhere is reused; an alumnus is refused), and the

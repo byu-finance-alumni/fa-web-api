@@ -27,7 +27,7 @@ from app.core.rate_limit import (
     RecordLoginRateLimit,
     check_change_password_budget,
 )
-from app.core.security import MaintenanceModeError
+from app.core.security import MaintenanceModeError, SessionSupersededError
 from app.models.audit import AuditLog
 from app.models.login_attempt import LoginAttempt
 from app.models.login_event import LoginEvent
@@ -62,9 +62,10 @@ class LoginContext(BaseModel):
     and Vercel's IP-geolocation headers. All optional and length-bounded; never
     trusted for authorization. Stored on the ``login_events`` row (success) or
     ``login_failures`` row (failure) for the engineer Logins tabs, and
-    ``ip_address`` is also the source key for the #457 automatic block and the
-    #456 abuse alerts. It is caller-supplied, so that block is built to survive a
-    forged value (see app/services/login_block.py, property 1). It cannot be
+    ``ip_address`` is also part of the sign-in cooldown's key and the source key
+    for the #457 automatic block and the #456 abuse alerts. It is
+    caller-supplied, so that block is built to survive a forged value (see
+    app/services/login_block.py, property 1). It cannot be
     replaced by the request's own forwarded address: these routes are called
     server-to-server from the frontend, so that address is the frontend's egress
     for every legitimate sign-in. ``extra='forbid'`` rejects unknown keys."""
@@ -117,10 +118,11 @@ class LoginThrottleStatus(BaseModel):
 
     ``reason`` is ``ok`` or ``cooldown`` and nothing else, and
     ``retry_after_seconds`` is set for ``cooldown`` only. Every field is derived
-    from the per-email failure counter (or, for a #457 block, from the source
-    address) — never from whether the email is a real account or whether that
-    account is hard-locked — so the body is identical for all of them
-    (anti-enumeration, see app/services/login_lockout.py). A hard-locked account
+    from the failure counter for the submitted email and source address (or, for
+    a #457 block, from the source address alone) — never from whether the email
+    is a real account or whether that account is hard-locked — so the body is
+    identical for all of them (anti-enumeration, see
+    app/services/login_lockout.py). A hard-locked account
     is refused AFTER authentication instead, with 403 / ``account_locked``.
 
     These routes no longer emit ``locked``; the frontend still shows one generic
@@ -215,7 +217,7 @@ async def record_login(
       2. Inserts a ``login_events`` row (the security log backing the engineer
          "Logins" tab; email is snapshotted so the history survives the user's
          later deletion).
-      3. Clears the rolling failed-login counter for this email (#182) — a real
+      3. Clears the rolling failed-login counters for this email (#182) — a real
          sign-in is the correct, un-abusable place to reset it, so it no longer
          runs on every authenticated request.
       4. Claims this sign-in as the account's single active session (#147).
@@ -379,60 +381,6 @@ class PasswordCompleteResponse(BaseModel):
     status: str = "ok"
 
 
-@router.post("/password/complete", response_model=PasswordCompleteResponse)
-async def password_complete(
-    user: CurrentDBUserAllowMustChange, session: SessionDep
-) -> PasswordCompleteResponse:
-    """Clear the force-password-change flag for the AUTHENTICATED caller.
-
-    DEPRECATED (#592) — superseded by ``POST /auth/password/change``, which
-    sets the password itself and only then clears the flag. This route clears
-    the flag on the caller's word alone, so a user can keep the admin-issued
-    temp password and still get through the gate. It is kept ONLY so app builds
-    deployed before the switch keep working while both sides roll out.
-    TODO(#592 follow-up, added 2026-10-07): delete this route once the app
-    calling ``/auth/password/change`` is live in prod.
-
-    Until then it carries the same session + maintenance gates as the new route
-    (appsec review 2026-10-07): it is on the force-change-exempt resolver, so
-    without them a superseded or engineer-REVOKED session could still clear the
-    flag.
-
-    EXEMPT from the force-password-change gate (it depends on the exempt
-    resolver): this is the very endpoint a flagged user calls to clear the flag,
-    so it must remain reachable while ``must_change_password`` is true.
-
-    Called by the frontend AFTER the user has set a new password via their own
-    Supabase session (the actual password change happens client-side). This
-    endpoint only flips ``users.must_change_password`` to false, and ONLY for
-    the token's own user — it takes no id and so can never clear anyone else's
-    flag. Any role may call it (it is a self-service action, not an admin one).
-
-    Idempotent: a caller whose flag is already false simply gets a 200 and no
-    audit row is written.
-    """
-    _enforce_single_session(user)
-    await _enforce_maintenance_mode(session, user)
-    db_user = await session.scalar(
-        select(User).where(User.user_id == user.user_id)
-    )
-    if db_user is not None and db_user.must_change_password:
-        db_user.must_change_password = False
-        session.add(
-            AuditLog(
-                user_id=user.user_id,
-                action_type="password_changed",
-                entity_type="user",
-                entity_id=user.user_id,
-                field_name="must_change_password",
-                old_value="true",
-                new_value="false",
-            )
-        )
-        await session.commit()
-    return PasswordCompleteResponse()
-
-
 # The app enforces the same rules client-side (SetPasswordForm.tsx); these are
 # the server's copy, so a direct API call can't skip them. 72 is bcrypt's input
 # limit, which Supabase enforces in BYTES — checking bytes here turns what would
@@ -460,10 +408,7 @@ async def password_change(
 ) -> PasswordCompleteResponse:
     """Finish a FORCED password change server-side (#592).
 
-    Replaces the old two-step flow (the browser set the password through its own
-    Supabase session, then told ``/auth/password/complete`` it had) in which the
-    API cleared ``must_change_password`` without any evidence the password had
-    changed. Here the API sets the password itself through the Supabase Admin
+    The API sets the password itself through the Supabase Admin
     API and clears the flag only after that succeeded — so a cleared flag always
     means the temp password is gone.
 
@@ -475,8 +420,11 @@ async def password_change(
         without ever knowing the old one.
       * The token must be the account's ACTIVE session (#147): a superseded or
         engineer-revoked session is refused (``session_superseded``) even though
-        this route uses the force-change-exempt resolver. Maintenance mode
-        refuses it too (503), like any other write.
+        this route uses the force-change-exempt resolver. The session must also
+        still be LIVE in Supabase: the active-session comparison passes when
+        either id is missing, so on its own it would accept a token whose
+        session has been ended. Maintenance mode refuses it too (503), like any
+        other write.
       * Same strength rules as the app's form: at least 8 characters, at most 72
         bytes, not the account's email address (case-insensitive). 422.
       * Not the current (temporary) password, when that can be checked
@@ -486,10 +434,14 @@ async def password_change(
     Rate limited per user (``auth:change_password``, 5/10 min), counted only
     once the request has passed the flag and strength checks — a 409 or a
     "too short" 422 does not spend the budget; a temp-password guess does. Audited as
-    ``password_changed``, like the route it replaces; the password itself is
-    never logged or stored here.
+    ``password_changed``; the password itself is never logged or stored here.
     """
     _enforce_single_session(user)
+    if (
+        await auth_sessions.live_session_created_at(session, user.session_id or "")
+        is None
+    ):
+        raise SessionSupersededError()
     await _enforce_maintenance_mode(session, user)
     if not user.must_change_password:
         raise ConflictError("No password change is pending for this account.")
@@ -550,14 +502,13 @@ async def password_change(
 # --- Pre-login throttling / lockout ------------------------------------------
 #
 # SECURITY: these two endpoints are UNAUTHENTICATED by necessity — they run
-# before the user has a session. They are therefore abusable: anyone who knows a
-# victim's email can spam `/auth/login/record` with `success=false` to put that
-# address into the short cooldown, or hammer `/auth/login/precheck` for probing.
-# Because a report from this route proves nothing about who sent it, it drives
-# the 5-minute cooldown ONLY and never the 24h hard lock (BT-1103-1, see the
-# module docstring of app/services/login_lockout.py). Neither route reveals
-# whether an email is registered OR LOCKED: both answer from the per-email
-# counter alone, so the response is the same for an unknown address, a real
+# before the user has a session. The cooldown is therefore counted per (email,
+# source address), so failures reported for one address do not affect the same
+# person signing in from another. Because a report from this route proves
+# nothing about who sent it, it drives the 5-minute cooldown ONLY and never the
+# 24h hard lock (BT-1103-1, see the module docstring of app/services/login_lockout.py).
+# Neither route reveals whether an email is registered OR LOCKED: both answer
+# from that counter alone, so the response is the same for an unknown address, a real
 # account, and a hard-locked one — see the anti-enumeration note in that same
 # module. A (pre-existing) lock is enforced after authentication (403 /
 # `account_locked`).
@@ -778,7 +729,11 @@ async def login_precheck(
     blocked = await _blocked_status(session, payload.context)
     if blocked is not None:
         return blocked
-    status_dict = await login_lockout.check_login(session, payload.email)
+    status_dict = await login_lockout.check_login(
+        session,
+        payload.email,
+        ip_address=payload.context.ip_address if payload.context else None,
+    )
     return LoginThrottleStatus(**status_dict)
 
 
@@ -841,12 +796,9 @@ async def login_record(
     #
     #   * it closes the anonymous row-creation primitive this route is (see the
     #     #423 note above) for the one caller already known to be abusing it, and
-    #   * it stops a blocked source driving OTHER people's addresses into the
-    #     cooldown. The per-email counter keys on the email, so an attacker's
-    #     reports of "victim@byu.edu failed" would otherwise still count against
-    #     the victim. Refusing to record them can only help the victim: the only
-    #     failures suppressed are the ones from an address that is already barred
-    #     from signing in.
+    #   * it stops a blocked source adding to the cooldown of other people who
+    #     sign in from the same address. The only failures suppressed are the
+    #     ones from an address that is already barred from signing in.
     #
     # The block does not need this route to keep running to stay in force — it is
     # a row with an expiry — so declining the write costs the feature nothing.
@@ -863,7 +815,10 @@ async def login_record(
         )
 
     status_dict = await login_lockout.record_attempt(
-        session, payload.email, success=False
+        session,
+        payload.email,
+        success=False,
+        ip_address=payload.context.ip_address if payload.context else None,
     )
     await _record_login_failure(session, payload)
     # Housekeeping, after both writes have committed. Self-throttled and

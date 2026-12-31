@@ -61,14 +61,14 @@ class _FailSession:
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts[obj.email_lc] = obj
+            self.attempts[(obj.email_lc, obj.ip_address)] = obj
         self.added.append(obj)
 
     async def delete(self, obj):
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts.pop(obj.email_lc, None)
+            self.attempts.pop((obj.email_lc, obj.ip_address), None)
 
     async def commit(self):
         self.commits += 1

@@ -70,7 +70,8 @@ from app.repositories.net_id import normalize_net_id
 from app.schemas.alumni import AlumniCreateFull
 from app.services import alumni as alumni_service
 from app.services import import_csv
-from app.services.attendee_match import _norm_col, _norm_email, _norm_name, surname_keys
+from app.services.attendee_match import _norm_col, _norm_email, _norm_name
+from app.services.friend_identity import id_chunks, load_friend_ids_by_surname
 from app.services.import_csv import unreadable_csv_message
 
 log = logging.getLogger(__name__)
@@ -330,32 +331,40 @@ async def load_friend_candidates(
     session: AsyncSession, last_names: Iterable[str]
 ) -> list[dict]:
     """Live FRIEND records (``is_alumni = false``) whose surname matches one of
-    the file's, with the contact fields the identity rule compares."""
-    keys = sorted({k for name in last_names for k in surname_keys(name)})
-    if not keys:
-        return []
-    rows = (
-        await session.execute(
-            select(
-                Alumni.alumni_id,
-                Alumni.first_name,
-                Alumni.preferred_first_name,
-                Alumni.last_name,
-                AlumniContactInfo.personal_email,
-                AlumniContactInfo.work_email,
-                AlumniContactInfo.phone,
-                Alumni.linkedin_url,
-            )
-            .outerjoin(AlumniContactInfo, AlumniContactInfo.alumni_id == Alumni.alumni_id)
-            .where(
-                Alumni.archived.is_(False),
-                Alumni.is_alumni.is_(False),
-                _norm_col(Alumni.last_name).in_(keys),
-            )
-            .order_by(Alumni.alumni_id.asc())
-            .limit(_LOOKUP_LIMIT)
+    the file's, with the contact fields the identity rule compares.
+
+    Surnames are compared in Python, normalised the same way on both sides
+    (``friend_identity.load_friend_ids_by_surname``): raw SQL equality never
+    finds a stored "O'Brien" or "Nuñez", and a missed friend is created twice.
+    No row limit, for the same reason."""
+    friend_ids = await load_friend_ids_by_surname(session, last_names)
+    rows: list = []
+    for ids in id_chunks(friend_ids):
+        rows.extend(
+            (
+                await session.execute(
+                    select(
+                        Alumni.alumni_id,
+                        Alumni.first_name,
+                        Alumni.preferred_first_name,
+                        Alumni.last_name,
+                        AlumniContactInfo.personal_email,
+                        AlumniContactInfo.work_email,
+                        AlumniContactInfo.phone,
+                        Alumni.linkedin_url,
+                    )
+                    .outerjoin(
+                        AlumniContactInfo, AlumniContactInfo.alumni_id == Alumni.alumni_id
+                    )
+                    .where(
+                        Alumni.archived.is_(False),
+                        Alumni.is_alumni.is_(False),
+                        Alumni.alumni_id.in_(ids),
+                    )
+                    .order_by(Alumni.alumni_id.asc())
+                )
+            ).all()
         )
-    ).all()
     return [
         {
             "alumni_id": alumni_id,
@@ -862,6 +871,13 @@ def _linkedin_key(url: object) -> str:
     return text.rstrip("/")
 
 
+def _surname_form(value: object) -> str:
+    """The whole surname, folded for the identity rule: accents, case,
+    punctuation and spacing ignored ("O'Brien" = "OBrien"). Suffixes are KEPT:
+    a father and son can share a phone, and "Smith Jr." is not "Smith"."""
+    return _norm_name(value).replace(" ", "")
+
+
 def _same_person(
     row: dict,
     first_keys: set[str],
@@ -871,7 +887,7 @@ def _same_person(
     linkedin_key: str = "",
 ) -> bool:
     """Full name + (a shared email OR the same phone OR the same LinkedIn)."""
-    if _norm_name(row["last_name"]) != last_key:
+    if _surname_form(row["last_name"]) != last_key:
         return False
     if _norm_name(row["first_name"]) not in first_keys:
         return False
@@ -942,7 +958,7 @@ async def evaluate_friends(session: AsyncSession, rows: list[dict]) -> dict:
                 if _same_person(
                     r,
                     {_norm_name(c["first_name"]), _norm_name(c["preferred_first_name"])} - {""},
-                    _norm_name(c["last_name"]),
+                    _surname_form(c["last_name"]),
                     c["emails"],
                     c["phone_key"],
                     c["linkedin_key"],
@@ -965,7 +981,7 @@ async def evaluate_friends(session: AsyncSession, rows: list[dict]) -> dict:
                     if _same_person(
                         r,
                         {_norm_name(p["first_name"])},
-                        _norm_name(p["last_name"]),
+                        _surname_form(p["last_name"]),
                         set(p["emails"]),
                         p["phone_key"],
                         p["linkedin_key"],

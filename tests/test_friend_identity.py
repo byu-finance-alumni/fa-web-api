@@ -12,7 +12,7 @@ Jake's decision (2026-09-16): "email + visible friend id".
     search accepts it.
 
 No DATABASE_URL: the route tests drive a hand-rolled session that answers the
-three batched lookups by inspecting the statement, and the rest are pure.
+batched lookups by inspecting the statement, and the rest are pure.
 """
 
 from __future__ import annotations
@@ -332,7 +332,7 @@ class _Result:
 
 
 class _FriendsSession:
-    """Answers the friends route's three batched lookups by inspecting the
+    """Answers the friends route's batched lookups by inspecting the
     statement: the roster (joins event_attendance), the email owners (reads
     personal_email) and the name-key friends (everything else). Records the
     rows added so a test can prove what was, and was not, written."""
@@ -357,6 +357,8 @@ class _FriendsSession:
             return _Result(self._roster)
         if "personal_email" in sql:
             return _Result(self._email_hits)
+        if "first_name" not in sql:  # the id + surname pass over all friends
+            return _Result([(hit[0], hit[3]) for hit in self._name_hits])
         return _Result(self._name_hits)
 
     def add(self, obj):
@@ -398,16 +400,19 @@ def _csv(text: str) -> bytes:
 
 
 @pytest.mark.anyio
-async def test_the_index_is_built_in_at_most_three_queries_never_one_per_row():
+async def test_the_index_is_built_in_a_fixed_number_of_queries_never_one_per_row():
     body = (
         "First name,Last name,Email\n"
         + "".join(f"Person{i},Surname{i},p{i}@x.com\n" for i in range(50))
         + "".join(f"NoMail{i},Surname{i},\n" for i in range(50))
     )
     rows, _errors, _ignored = attendee_match.parse_and_map(_csv(body))
-    session = _FriendsSession()
+    session = _FriendsSession(
+        name_hits=[(i + 1, f"NoMail{i}", None, f"Surname{i}", None) for i in range(50)]
+    )
     await friend_identity.build_friend_index(session, 7, rows)
-    assert len(session.queries) == 3
+    # Roster, emails, friend surnames, details of the surname hits.
+    assert len(session.queries) == 4
 
 
 @pytest.mark.anyio
@@ -437,11 +442,15 @@ async def test_the_email_lookup_reads_both_email_columns_and_skips_archived_rows
 @pytest.mark.anyio
 async def test_the_name_lookup_is_restricted_to_live_friends():
     rows, _errors, _ignored = attendee_match.parse_and_map(_csv("First name,Last name\nJane,Doe\n"))
-    session = _FriendsSession()
+    session = _FriendsSession(name_hits=[(9, "Jane", None, "Doe", None)])
     await friend_identity.build_friend_index(session, 7, rows)
-    name_sql = session.queries[-1]
-    assert "is_alumni IS false" in name_sql
-    assert "archived IS false" in name_sql
+    surname_sql, detail_sql = session.queries[-2:]
+    for sql in (surname_sql, detail_sql):
+        assert "is_alumni IS false" in sql
+        assert "archived IS false" in sql
+        # Surnames are compared in Python, and no limit may drop a match.
+        assert "lower(trim(alumni.last_name))" not in sql
+        assert "LIMIT" not in sql
 
 
 @pytest.mark.anyio

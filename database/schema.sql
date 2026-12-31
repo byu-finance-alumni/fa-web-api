@@ -49,7 +49,7 @@ CREATE TABLE users (
     last_login_at   timestamptz,
     -- Force a password change on next login. Set true on account creation (temp
     -- password) or a super_admin password reset; cleared by the user themselves
-    -- via POST /auth/password/complete. See app/api/routes/auth.py.
+    -- via POST /auth/password/change. See app/api/routes/auth.py.
     must_change_password boolean NOT NULL DEFAULT false,
     -- Hard account lock after too many failed logins (see login_attempts and
     -- app/services/login_lockout.py). Cleared by a super_admin password reset.
@@ -71,12 +71,14 @@ CREATE TABLE users (
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- Rolling per-email failed-login counter driving the pre-login cooldown and
--- (for registered emails) the hard lock above. Keyed by lowercased email so it
--- is case-insensitive; intentionally NOT a FK to users so the cooldown path
+-- Rolling failed-login counter driving the pre-login cooldown. One row per
+-- (lowercased email, source address), so a cooldown only affects sign-ins from
+-- the address its failures were reported for; ip_address is '' when no usable
+-- address was forwarded. Intentionally NOT a FK to users so the cooldown path
 -- works for non-existent emails too and cannot be used to enumerate accounts.
 CREATE TABLE login_attempts (
-    email_lc        text PRIMARY KEY,
+    email_lc        text NOT NULL,
+    ip_address      text NOT NULL DEFAULT '',
     failed_count    int NOT NULL DEFAULT 0,
     first_failed_at timestamptz,
     last_failed_at  timestamptz,
@@ -84,7 +86,8 @@ CREATE TABLE login_attempts (
     updated_at      timestamptz NOT NULL DEFAULT now(),
     -- email_lc must already be lowercased by the writer (#176). See
     -- migrations/2026-07-03_fleet_audit_constraints_indexes.sql.
-    CONSTRAINT ck_login_attempts_email_lc_lower CHECK (email_lc = lower(email_lc))
+    CONSTRAINT ck_login_attempts_email_lc_lower CHECK (email_lc = lower(email_lc)),
+    CONSTRAINT login_attempts_pkey PRIMARY KEY (email_lc, ip_address)
 );
 
 -- Login history (security log). One row per successful sign-in, written by

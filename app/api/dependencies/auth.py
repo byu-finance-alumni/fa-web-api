@@ -14,7 +14,6 @@ from typing import Annotated
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit_context import set_audit_actor
@@ -31,12 +30,11 @@ from app.core.security import (
     SessionSupersededError,
     verify_supabase_jwt,
 )
-from app.models.login_attempt import LoginAttempt
 from app.repositories.permissions import load_grants
 from app.repositories.user import get_user_with_roles_by_auth_id
 from app.schemas.auth import AuthenticatedUser, UserContext
 from app.services import maintenance
-from app.services.login_lockout import is_lock_active
+from app.services.login_lockout import clear_attempts, is_lock_active
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +78,7 @@ async def get_current_db_user_allow_must_change(
     required) EXCEPT it does NOT raise ``MustChangePasswordError`` when the user
     still holds the flag. This is the EXEMPT variant used only by the handful of
     routes a flagged user must still reach to complete the change itself
-    (``GET /auth/context`` and ``POST /auth/password/complete``). Every other
+    (``GET /auth/context`` and ``POST /auth/password/change``). Every other
     authenticated route uses ``get_current_db_user``, which enforces the gate.
 
     Raises AuthError (401) if the token subject isn't a valid id,
@@ -163,7 +161,7 @@ async def get_current_db_user(
     on an admin-issued temp password. This is enforced server-side on EVERY
     authenticated route — the frontend gate is NOT sufficient, since a valid
     session token could otherwise call data endpoints directly and bypass the
-    forced change. Only ``GET /auth/context`` and ``POST /auth/password/complete``
+    forced change. Only ``GET /auth/context`` and ``POST /auth/password/change``
     depend on the exempt variant above so the user can read and clear the flag.
     """
     user = await get_current_db_user_allow_must_change(current, session)
@@ -198,11 +196,10 @@ async def _enforce_maintenance_mode(
         that is accepted, because the frontend relies on it to decide where to
         send them (the ``(app)`` layout reads it, finds they are not an engineer,
         and redirects to the maintenance page).
-      * ``POST /auth/password/complete`` (deprecated) and its replacement
-        ``POST /auth/password/change`` (#592) are on the exempt resolver too,
-        but each calls this gate and ``_enforce_single_session`` ITSELF: one
-        sets a real password and the other clears the temp-password flag, and a
-        revoked session must be able to do neither.
+      * ``POST /auth/password/change`` (#592) is on the exempt resolver too, but
+        it calls this gate and ``_enforce_single_session`` ITSELF, and also
+        requires the token's session to still be live: it sets a real password,
+        which a revoked session must not be able to do.
 
     Everything that reads or writes application data goes through this gate.
 
@@ -258,25 +255,23 @@ async def _clear_login_attempts(session: AsyncSession, email: str) -> None:
 
     Called from ``POST /auth/login`` (the authenticated sign-in the frontend
     fires right after a successful password auth) — the only trustworthy,
-    un-abusable place to drop the rolling ``login_attempts`` row, replacing both
+    un-abusable place to drop the rolling ``login_attempts`` rows, replacing both
     the old unauthenticated ``/auth/login/record {success:true}`` clear AND the
-    per-request resolver clear removed in #182. Keyed on the lowercased email to
-    match the throttle's case-insensitive keying.
+    per-request resolver clear removed in #182. Clears the email's rows for every
+    source address.
 
     Does NOT manage the transaction — the caller owns the commit, so the clear
     lands atomically with the rest of the sign-in bookkeeping (last_login_at,
     login_events, the single-session claim).
     """
-    await session.execute(
-        delete(LoginAttempt).where(LoginAttempt.email_lc == email.lower())
-    )
+    await clear_attempts(session, email)
 
 
 CurrentDBUser = Annotated[UserContext, Depends(get_current_db_user)]
 # EXEMPT variant: same resolution (valid token, provisioned + active) but does
 # NOT enforce the force-password-change gate. Use ONLY on the routes a flagged
 # user must reach to complete the change (GET /auth/context, POST
-# /auth/password/complete).
+# /auth/password/change).
 CurrentDBUserAllowMustChange = Annotated[
     UserContext, Depends(get_current_db_user_allow_must_change)
 ]

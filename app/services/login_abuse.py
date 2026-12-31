@@ -21,10 +21,11 @@ All three sources stayed under it — and it would not have mattered, because it
 an in-memory fixed-window counter, so on Vercel it is per warm instance and
 shared by nobody.
 
-``app/services/login_lockout.py`` counts failures PER EMAIL. Its cooldown needs
-10 failures against ONE address; the sources above averaged 2.8, 4.3 and 1.1.
-A campaign that spreads itself across 200 addresses is invisible to a per-email
-counter by construction. That is the gap this module fills: it counts per SOURCE.
+``app/services/login_lockout.py`` counts failures per (email, source address).
+Its cooldown needs 10 failures against ONE email; the sources above averaged 2.8, 4.3 and 1.1.
+A campaign that spreads itself across 200 emails is invisible to a counter keyed
+on the email by construction. That is the gap this module fills: it counts per
+SOURCE, whatever the email.
 
 Neither of those is replaced.
 
@@ -220,7 +221,7 @@ SPRAY_MIN_DISTINCT_EMAILS = 8
 #   134.82.68.139 ........................... 222
 #
 # Thirty is 7.5x the fumbling user and cannot be reached by one address at all
-# without first tripping the per-email cooldown and then the hard lock, so
+# without first tripping the sign-in cooldown, so
 # crossing it means either several accounts or a deliberately-paced attacker.
 # Every real source above clears it by a factor of six or more.
 BURST_MIN_ATTEMPTS = 30
@@ -1137,8 +1138,7 @@ async def observe_failure(
     address in that field, so the IP an alert names is a LEAD, not a verdict — it
     can be forged to make an innocent address look guilty, or rotated per request
     to evade detection entirely. It costs an attacker nothing to do either. What
-    it buys them is silence, not access: none of this grants a login, and the
-    per-email cooldown and hard lock are unaffected because they key on the email.
+    it buys them is silence, not access: none of this grants a login.
     Verify against the edge's own logs before blocking anything.
 
     ⚠️ SINCE #457 THIS FIELD CAN GET SOMEONE REFUSED, not merely reported, which

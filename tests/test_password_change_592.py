@@ -1,12 +1,11 @@
 """#592 — ``POST /auth/password/change``: the API sets the password itself.
 
-The old flow cleared ``must_change_password`` on the caller's word
-(``/auth/password/complete``), so a user could keep the admin-issued temp
-password. The new route only clears the flag after the Supabase Admin API has
+The route only clears the flag after the Supabase Admin API has
 actually set the new password, and refuses the temp password itself when that is
 detectable. All offline: the Admin API call and the reuse check are faked.
 """
 
+import datetime
 import uuid
 from types import SimpleNamespace
 
@@ -19,12 +18,12 @@ from app.core.database import get_session
 from app.core.errors import ServiceError
 from app.main import app
 from app.schemas.auth import UserContext
-from app.services import maintenance, supabase_admin
+from app.services import auth_sessions, maintenance, supabase_admin
 
 AUTH_UUID = uuid.UUID("22222222-2222-2222-2222-222222222222")
 
 
-def _ctx(*, must_change=True, session_id=None, active_session_id=None, roles=("view_only",)):
+def _ctx(*, must_change=True, session_id="live", active_session_id=None, roles=("view_only",)):
     return UserContext(
         user_id=5,
         auth_user_id=AUTH_UUID,
@@ -69,9 +68,13 @@ def calls(monkeypatch):
     async def _maintenance_off(_session, _user):
         return None
 
+    async def _live(_session, session_id):
+        return datetime.datetime.now(datetime.UTC) if session_id == "live" else None
+
     monkeypatch.setattr(supabase_admin, "set_user_password", _set)
     monkeypatch.setattr(supabase_admin, "password_matches_current", _matches)
     monkeypatch.setattr(auth_routes, "_enforce_maintenance_mode", _maintenance_off)
+    monkeypatch.setattr(auth_sessions, "live_session_created_at", _live)
     return seen
 
 
@@ -202,6 +205,24 @@ def test_superseded_session_is_refused(calls):
     assert calls["set"] == []
 
 
+@pytest.mark.parametrize("session_id", ["ended", None])
+@pytest.mark.parametrize("active_session_id", [None, "ended"])
+def test_a_session_that_is_not_live_is_refused(calls, session_id, active_session_id):
+    """The active-session comparison passes when either id is missing or they
+    match; the session must also still exist in Supabase."""
+    user = _db_user()
+    session = _Session(user)
+    resp = _post(
+        session,
+        _ctx(session_id=session_id, active_session_id=active_session_id),
+        {"new_password": "a-brand-new-one"},
+    )
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "session_superseded"
+    assert calls["set"] == []
+    assert user.must_change_password is True
+
+
 def test_maintenance_mode_refuses_non_engineers(calls, monkeypatch):
     # Undo the fixture's bypass and drive the real gate with maintenance ON.
     from app.api.dependencies import auth as auth_deps
@@ -258,70 +279,6 @@ def test_an_unrunnable_reuse_check_is_logged_at_error(calls, caplog):
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert any("reuse check could not run" in r.getMessage() for r in errors)
     assert "a-brand-new-one" not in caplog.text
-
-
-def test_old_complete_route_still_works(calls):
-    """Kept during the rollout so app builds that predate the switch still get
-    through the gate (#592 follow-up removes it)."""
-    user = _db_user()
-    session = _Session(user)
-
-    async def _s():
-        yield session
-
-    app.dependency_overrides[get_session] = _s
-    app.dependency_overrides[get_current_db_user_allow_must_change] = lambda: _ctx()
-    try:
-        with TestClient(app) as client:
-            resp = client.post("/auth/password/complete")
-    finally:
-        app.dependency_overrides.pop(get_session, None)
-        app.dependency_overrides.pop(get_current_db_user_allow_must_change, None)
-    assert resp.status_code == 200
-    assert user.must_change_password is False
-
-
-def _complete(session, ctx):
-    async def _s():
-        yield session
-
-    app.dependency_overrides[get_session] = _s
-    app.dependency_overrides[get_current_db_user_allow_must_change] = lambda: ctx
-    try:
-        with TestClient(app, raise_server_exceptions=False) as client:
-            return client.post("/auth/password/complete")
-    finally:
-        app.dependency_overrides.pop(get_session, None)
-        app.dependency_overrides.pop(get_current_db_user_allow_must_change, None)
-
-
-def test_old_complete_route_refuses_a_superseded_or_revoked_session(calls):
-    """Appsec review: the deprecated route must not let a revoked session clear
-    the flag while it survives the rollout."""
-    user = _db_user()
-    session = _Session(user)
-    resp = _complete(
-        session, _ctx(session_id="stolen", active_session_id="revoked:2026-10-07")
-    )
-    assert resp.json()["error"]["code"] == "session_superseded"
-    assert user.must_change_password is True
-    assert session.commits == 0
-
-
-def test_old_complete_route_refuses_during_maintenance(monkeypatch):
-    from app.api.dependencies import auth as auth_deps
-
-    async def _on(_session):
-        return SimpleNamespace(enabled=True, message=None)
-
-    monkeypatch.setattr(
-        auth_routes, "_enforce_maintenance_mode", auth_deps._enforce_maintenance_mode
-    )
-    monkeypatch.setattr(maintenance, "read_status", _on)
-    user = _db_user()
-    resp = _complete(_Session(user), _ctx())
-    assert resp.status_code == 503
-    assert user.must_change_password is True
 
 
 # --- the reuse check itself ---------------------------------------------------

@@ -557,6 +557,10 @@ class _DeleteSession:
     def add(self, obj):
         self.added.append(obj)
 
+    async def execute(self, stmt):
+        # Clearing the account's login_attempts rows.
+        assert stmt.is_delete and stmt.table.name == "login_attempts"
+
     async def delete(self, obj):
         self.deleted.append(obj)
 
@@ -603,6 +607,10 @@ class _RoleCountSession:
 
     def add(self, obj):
         self.added.append(obj)
+
+    async def execute(self, stmt):
+        # Clearing the account's login_attempts rows.
+        assert stmt.is_delete and stmt.table.name == "login_attempts"
 
     async def delete(self, obj):
         self.deleted.append(obj)

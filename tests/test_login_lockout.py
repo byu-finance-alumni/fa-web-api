@@ -34,7 +34,7 @@ class FakeSession:
     """In-memory stand-in for AsyncSession covering what the service uses.
 
     Holds a single optional registered ``User`` and a dict of ``LoginAttempt``
-    rows keyed by ``email_lc``. ``scalar`` answers the case-insensitive user
+    rows keyed by ``(email_lc, ip_address)``. ``scalar`` answers the case-insensitive user
     lookup; ``get`` answers the LoginAttempt primary-key lookup.
     """
 
@@ -55,11 +55,17 @@ class FakeSession:
 
     def add(self, obj):
         if isinstance(obj, ll.LoginAttempt):
-            self.attempts[obj.email_lc] = obj
+            self.attempts[(obj.email_lc, obj.ip_address)] = obj
 
     async def delete(self, obj):
         if isinstance(obj, ll.LoginAttempt):
-            self.attempts.pop(obj.email_lc, None)
+            self.attempts.pop((obj.email_lc, obj.ip_address), None)
+
+    async def execute(self, stmt):
+        # The only statement is clear_attempts' DELETE by email.
+        assert stmt.is_delete
+        (email,) = stmt.compile().params.values()
+        self.attempts = {k: v for k, v in self.attempts.items() if k[0] != email}
 
     async def commit(self):
         self.commits += 1
@@ -122,7 +128,7 @@ def test_many_failures_cool_down_but_never_hard_lock_a_registered_account():
         else:
             assert status["reason"] == "ok"
     assert set(status) == {"allowed", "reason", "retry_after_seconds"}
-    assert session.attempts[REGISTERED_EMAIL.lower()].failed_count == MANY
+    assert session.attempts[(REGISTERED_EMAIL.lower(), "")].failed_count == MANY
 
 
 def test_failures_do_not_extend_a_live_lock():
@@ -220,7 +226,7 @@ def test_window_reset_drops_stale_count():
     session = FakeSession(user=_registered_user())
     # Accumulate up to (but not tripping) the cooldown.
     _fail_n(session, REGISTERED_EMAIL, ll.COOLDOWN_THRESHOLD - 1)
-    row = session.attempts[REGISTERED_EMAIL.lower()]
+    row = session.attempts[(REGISTERED_EMAIL.lower(), "")]
     assert row.failed_count == ll.COOLDOWN_THRESHOLD - 1
 
     # Age the last failure beyond the rolling window.
@@ -239,8 +245,8 @@ def test_email_keying_is_case_insensitive():
     run(ll.record_attempt(session, "Alum@BYU.edu", success=False))
     run(ll.record_attempt(session, "alum@byu.edu", success=False))
     # Both failures land on the same lowercased key.
-    assert set(session.attempts) == {"alum@byu.edu"}
-    assert session.attempts["alum@byu.edu"].failed_count == 2
+    assert set(session.attempts) == {("alum@byu.edu", "")}
+    assert session.attempts[("alum@byu.edu", "")].failed_count == 2
 
 
 # --- expiry of existing locks (HARD_LOCK_DURATION) ----------------------------

@@ -2181,7 +2181,8 @@ async def reset_password(
          (both halves, as in ``revoke_user_sessions``), so a token issued before
          the reset can no longer be used here — including to choose the new
          password through ``POST /auth/password/change``. Signing in with the
-         temp password claims a fresh session as usual.
+         temp password claims a fresh session as usual. Skipped when the actor
+         resets their own password.
       4. Clear any hard lock (``locked_at`` / ``locked_reason``) and delete the
          ``login_attempts`` rows for that email, so the user can log in again
          immediately.
@@ -2209,28 +2210,31 @@ async def reset_password(
     # stamped either way and is enough on its own to refuse the old sessions on
     # this API: they do not match it, and being older than ``active_session_at``
     # they cannot claim the account back through POST /auth/login.
-    now = datetime.datetime.now(datetime.UTC)
-    try:
-        async with session.begin_nested():
-            await auth_sessions.delete_supabase_sessions_for_user(
-                session, user.auth_user_id
+    # Someone resetting their OWN password keeps their session: ending it would
+    # close the page before they could copy the temp password shown once here.
+    if user.user_id != actor.user_id:
+        now = datetime.datetime.now(datetime.UTC)
+        try:
+            async with session.begin_nested():
+                await auth_sessions.delete_supabase_sessions_for_user(
+                    session, user.auth_user_id
+                )
+            # POST /auth/login only accepts a session created at or after
+            # ``active_session_at``, and Supabase stamps that creation time from its
+            # own clock. With every older session gone there is nothing left for the
+            # timestamp to hold back, so allow for that clock running behind ours.
+            active_session_at = now - _SESSION_CLOCK_LEEWAY
+        except (ServiceError, SQLAlchemyError):
+            logger.error(
+                "Reset for user %s: the Supabase sessions could not be deleted. "
+                "They are refused by this API but still exist; revoke them from the "
+                "engineer Sessions screen.",
+                user_id,
             )
-        # POST /auth/login only accepts a session created at or after
-        # ``active_session_at``, and Supabase stamps that creation time from its
-        # own clock. With every older session gone there is nothing left for the
-        # timestamp to hold back, so allow for that clock running behind ours.
-        active_session_at = now - _SESSION_CLOCK_LEEWAY
-    except (ServiceError, SQLAlchemyError):
-        logger.error(
-            "Reset for user %s: the Supabase sessions could not be deleted. "
-            "They are refused by this API but still exist; revoke them from the "
-            "engineer Sessions screen.",
-            user_id,
-        )
-        # Older sessions survive, so the timestamp must exclude all of them.
-        active_session_at = now
-    user.active_session_id = auth_sessions.new_sentinel()
-    user.active_session_at = active_session_at
+            # Older sessions survive, so the timestamp must exclude all of them.
+            active_session_at = now
+        user.active_session_id = auth_sessions.new_sentinel()
+        user.active_session_at = active_session_at
 
     # An expired lock was no longer refusing the account; audit it as active.
     was_locked = login_lockout.is_lock_active(user.locked_at)

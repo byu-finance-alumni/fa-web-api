@@ -437,3 +437,15 @@ def test_a_failed_supabase_reset_leaves_the_session_alone(
     assert client.post("/admin/users/7/reset-password").status_code == 502
     assert db.get(User, 7).active_session_id == "old"
     assert "old" in supabase.sessions
+
+
+def test_resetting_your_own_password_keeps_your_session(client, db, supabase):
+    """The temp password is shown once, on the page the reset was pressed on."""
+    _signed_in(db, supabase)
+    app.dependency_overrides[get_current_db_user] = lambda: UserContext(
+        user_id=7, auth_user_id=AUTH_UUID, roles=["super_admin"]
+    )
+    assert client.post("/admin/users/7/reset-password").status_code == 200
+    assert db.get(User, 7).active_session_id == "old"
+    assert "old" in supabase.sessions
+    assert _change(client, "old").status_code == 200

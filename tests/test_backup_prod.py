@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -1397,7 +1398,7 @@ def test_webhook_fires_on_failure_only_and_carries_no_secret(inc, monkeypatch, w
     assert timeout == 10
     assert list(payload) == ["text"]
     text = payload["text"]
-    assert text.startswith("prod backup FAILED at 2026-")
+    assert re.match(r"prod backup FAILED at \d{4}-\d{2}-\d{2}T", text)
     assert bp.utc_stamp(T2) in text
     assert "below the floor" in text
     assert "\n" not in text

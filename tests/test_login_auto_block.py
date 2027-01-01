@@ -670,7 +670,7 @@ class _RouteSession(FakeSession):
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts[obj.email_lc] = obj
+            self.attempts[(obj.email_lc, obj.ip_address)] = obj
         if isinstance(obj, LoginFailure):
             self.data.record_failure(ip=obj.ip_address or "", email=obj.email)
 
@@ -678,7 +678,7 @@ class _RouteSession(FakeSession):
         from app.models.login_attempt import LoginAttempt
 
         if isinstance(obj, LoginAttempt):
-            self.attempts.pop(obj.email_lc, None)
+            self.attempts.pop((obj.email_lc, obj.ip_address), None)
 
     async def commit(self):
         self.commits += 1

@@ -1,16 +1,17 @@
 """Tests for the "force password change on first login" feature.
 
-Covers the four contract points, all offline against fake in-memory sessions
+Covers the three contract points, all offline against fake in-memory sessions
 (mirroring tests/test_admin_user_mgmt.py and tests/test_login_routes.py):
 
   * POST /admin/users sets must_change_password=True on the new row.
   * POST /admin/users/{id}/reset-password sets must_change_password=True.
   * GET /auth/context echoes the current user's must_change_password flag.
-  * POST /auth/password/complete clears ONLY the caller's flag, requires auth
-    (401 unauth), is idempotent, and acts on the token's user — it takes no id,
-    so it can never clear someone else's flag.
+
+Setting the new password and clearing the flag (POST /auth/password/change) is
+covered in tests/test_password_change_592.py.
 """
 
+import contextlib
 import uuid
 from types import SimpleNamespace
 
@@ -135,8 +136,11 @@ class _ResetSession:
     def add(self, obj):
         self.added.append(obj)
 
-    async def execute(self, _stmt):
-        pass
+    async def execute(self, _stmt, _params=None):
+        return SimpleNamespace(all=lambda: [])
+
+    def begin_nested(self):
+        return contextlib.nullcontext()
 
     async def commit(self):
         self.commits += 1
@@ -195,128 +199,6 @@ def test_context_returns_must_change_password_false():
 
     assert resp.status_code == 200
     assert resp.json()["must_change_password"] is False
-
-
-# --- POST /auth/password/complete --------------------------------------------
-
-
-class _CompleteSession:
-    """Fake session for the complete route: ``scalar`` returns the seeded row
-    (the route loads the User by user_id); ``add``/``commit`` recorded."""
-
-    def __init__(self, user):
-        self.user = user
-        self.added: list = []
-        self.commits = 0
-        self.scalar_calls = 0
-
-    async def scalar(self, _stmt):
-        self.scalar_calls += 1
-        return self.user
-
-    def add(self, obj):
-        self.added.append(obj)
-
-    async def commit(self):
-        self.commits += 1
-
-
-def _db_user(user_id, *, must_change_password):
-    return SimpleNamespace(
-        user_id=user_id,
-        must_change_password=must_change_password,
-    )
-
-
-def test_password_complete_requires_auth():
-    app.dependency_overrides[get_session] = _no_db_session
-    with TestClient(app) as client:
-        resp = client.post("/auth/password/complete")
-    app.dependency_overrides.clear()
-    assert resp.status_code == 401
-    assert resp.json()["error"]["code"] == "unauthorized"
-
-
-def test_password_complete_clears_callers_flag_and_audits():
-    user = _db_user(5, must_change_password=True)
-    session = _CompleteSession(user)
-
-    async def _session():
-        yield session
-
-    app.dependency_overrides[get_session] = _session
-    app.dependency_overrides[get_current_db_user_allow_must_change] = (
-        lambda: _ctx("view_only", user_id=5, must_change_password=True)
-    )
-    with TestClient(app) as client:
-        resp = client.post("/auth/password/complete")
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
-    # ONLY the caller's row was flipped.
-    assert user.must_change_password is False
-    audit = next(a for a in session.added if type(a).__name__ == "AuditLog")
-    assert audit.action_type == "password_changed"
-    assert audit.entity_type == "user"
-    assert audit.entity_id == 5
-    assert audit.user_id == 5  # acted on self
-    assert session.commits == 1
-
-
-def test_password_complete_uses_token_user_not_any_supplied_id():
-    """The endpoint takes no id and loads strictly by the token's user_id, so it
-    can only ever touch the caller's own row — a body/query id is ignored."""
-    user = _db_user(5, must_change_password=True)
-    session = _CompleteSession(user)
-    captured: dict = {}
-
-    async def _capturing_scalar(stmt):
-        # Confirm the WHERE clause keys on the token's user_id (5), never some
-        # attacker-supplied victim id.
-        captured["sql"] = str(stmt.compile(compile_kwargs={"literal_binds": True}))
-        return user
-
-    session.scalar = _capturing_scalar  # type: ignore[method-assign]
-
-    async def _session():
-        yield session
-
-    app.dependency_overrides[get_session] = _session
-    app.dependency_overrides[get_current_db_user_allow_must_change] = (
-        lambda: _ctx("view_only", user_id=5, must_change_password=True)
-    )
-    with TestClient(app) as client:
-        # Attempt to smuggle a victim id in the body — it must be ignored.
-        resp = client.post("/auth/password/complete", json={"user_id": 999})
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    assert user.must_change_password is False
-    assert "user_id = 5" in captured["sql"]
-    assert "999" not in captured["sql"]
-
-
-def test_password_complete_is_idempotent_when_already_false():
-    user = _db_user(5, must_change_password=False)
-    session = _CompleteSession(user)
-
-    async def _session():
-        yield session
-
-    app.dependency_overrides[get_session] = _session
-    app.dependency_overrides[get_current_db_user_allow_must_change] = (
-        lambda: _ctx("view_only", user_id=5, must_change_password=False)
-    )
-    with TestClient(app) as client:
-        resp = client.post("/auth/password/complete")
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
-    # No change -> no audit, no commit.
-    assert not any(type(a).__name__ == "AuditLog" for a in session.added)
-    assert session.commits == 0
 
 
 # --- backend gate enforcement (appsec CRITICAL) ------------------------------
@@ -390,28 +272,6 @@ def test_flagged_user_can_reach_context():
 
     assert resp.status_code == 200
     assert resp.json()["must_change_password"] is True
-
-
-def test_flagged_user_can_reach_password_complete():
-    """The exempt POST /auth/password/complete stays reachable while flagged and
-    clears the flag (200)."""
-    user = _db_user(5, must_change_password=True)
-    session = _CompleteSession(user)
-
-    async def _session():
-        yield session
-
-    app.dependency_overrides[get_session] = _session
-    app.dependency_overrides[get_current_db_user_allow_must_change] = (
-        lambda: _ctx("view_only", user_id=5, must_change_password=True)
-    )
-    with TestClient(app) as client:
-        resp = client.post("/auth/password/complete")
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
-    assert user.must_change_password is False
 
 
 def test_user_reaches_protected_endpoint_again_after_flag_cleared(monkeypatch):

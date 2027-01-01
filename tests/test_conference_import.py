@@ -602,8 +602,11 @@ class _SqlSession:
         self.sql: list[str] = []
 
     async def execute(self, stmt):
-        self.sql.append(str(stmt))
-        return SimpleNamespace(all=lambda: [])
+        sql = str(stmt)
+        self.sql.append(sql)
+        # The friend lookup's first pass needs a hit for its second to run.
+        first_pass = "is_alumni IS false" in sql and "first_name" not in sql
+        return SimpleNamespace(all=lambda: [(1, "Bee")] if first_pass else [])
 
 
 @pytest.mark.anyio
@@ -615,9 +618,13 @@ async def test_lookups_skip_archived_records_and_scope_friends_and_alumni():
     await real.load_alumni_email_owners(s, ["a@example.org"])
     await real.load_events_by_name(s, [RE.lower()])
     await real.load_attendance(s, [1], [2])
-    net_sql, friend_sql, owner_sql, event_sql, att_sql = s.sql
+    net_sql, surname_sql, friend_sql, owner_sql, event_sql, att_sql = s.sql
     assert "archived IS false" in net_sql
-    assert "archived IS false" in friend_sql and "is_alumni IS false" in friend_sql
+    for sql in (surname_sql, friend_sql):
+        assert "archived IS false" in sql and "is_alumni IS false" in sql
+        # Never filtered on the raw surname, never cut off by a limit.
+        assert "lower(trim(alumni.last_name))" not in sql
+        assert "LIMIT" not in sql
     assert "archived IS false" in owner_sql and "is_alumni IS true" in owner_sql
     assert "lower(trim(events.event_name))" in event_sql
     assert "event_attendance" in att_sql

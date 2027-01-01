@@ -73,12 +73,12 @@ class _Session:
 
     def add(self, obj):
         if isinstance(obj, LoginAttempt):
-            self.attempts[obj.email_lc] = obj
+            self.attempts[(obj.email_lc, obj.ip_address)] = obj
         self.added.append(obj)
 
     async def delete(self, obj):
         if isinstance(obj, LoginAttempt):
-            self.attempts.pop(obj.email_lc, None)
+            self.attempts.pop((obj.email_lc, obj.ip_address), None)
 
     async def execute(self, stmt):
         self.executed.append(stmt)

@@ -5,6 +5,11 @@ this service to (a) refuse to even attempt a login that is currently throttled
 (``check_login``) and (b) record the outcome of each attempt (``record_attempt``).
 The throttle state lives in the ``login_attempts`` table.
 
+Failures are counted per (email, source address), not per email: the frontend
+forwards the client's address with both calls, and a cooldown applies only to
+sign-ins for that email FROM THAT ADDRESS. A missing or invalid address counts
+under the empty string (see :func:`normalize_source`).
+
 Two layers, by failed-attempt count within a rolling window:
 
   * COOLDOWN (soft, time-boxed): at ``COOLDOWN_THRESHOLD`` failures we set a short
@@ -38,25 +43,30 @@ Security tradeoffs (documented for the appsec review):
     UNAUTHENTICATED, so nothing they return may depend on whether the email is a
     real account or whether that account is hard-locked. Both public functions
     below derive their answer ONLY from the ``login_attempts`` counter row,
-    which is keyed on the caller-supplied email string and behaves identically
+    which is keyed on the caller-supplied email and address and behaves identically
     for a registered and an unregistered address. Neither looks the user up.
     A (pre-existing) hard lock is enforced after authentication instead
     (``get_current_db_user_allow_must_change`` refuses a locked account's token
     with 403 / ``account_locked``) — the only place the lock state can be
     revealed safely, since the caller has already proven the password.
 
-  * Cooldown denial-of-service: the cooldown keys on the email, so anyone who
-    knows an address can keep it in a cooldown with a steady trickle of reports.
-    That is accepted: it is at most ``COOLDOWN_MINUTES`` at a time, it clears on
-    its own, and it is bounded by the per-IP limiter and the #457 automatic
-    source block on ``/auth/login/record``.
+  * Cooldown scope: failures reported for one address do not affect the same
+    person signing in from another. What remains: someone at the same network
+    address as the staff member (a shared office or campus network) can still
+    trigger the cooldown for them. The address is also reported by the caller
+    rather than verified, so the same is true of a report that names the staff
+    member's address. Either way it is at most ``COOLDOWN_MINUTES`` at a time,
+    clears on its own, and is bounded by the per-IP limiter and the #457
+    automatic source block on ``/auth/login/record``.
 """
 
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import math
 
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.login_attempt import LoginAttempt
@@ -103,8 +113,43 @@ def _normalize(email: str) -> str:
     return email.strip().lower()
 
 
-async def _get_attempt(session: AsyncSession, email_lc: str) -> LoginAttempt | None:
-    return await session.get(LoginAttempt, email_lc)
+# Longest address accepted; the same bound the routes put on the field.
+_MAX_ADDRESS_CHARS = 64
+
+
+def normalize_source(ip_address: str | None) -> str:
+    """The counter key for a forwarded source address; ``""`` when unusable.
+
+    Only a valid IPv4/IPv6 address is returned, in canonical form, so equivalent
+    spellings share one counter and nothing else ever reaches the query. An
+    IPv4-mapped IPv6 address counts as its IPv4 address. A zone id (``%eth0``) is
+    refused up front: ``ipaddress`` accepts arbitrary text after the ``%``.
+    """
+    value = (ip_address or "").strip()
+    if not value or len(value) > _MAX_ADDRESS_CHARS or "%" in value:
+        return ""
+    try:
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return ""
+    return str(getattr(parsed, "ipv4_mapped", None) or parsed)
+
+
+async def _get_attempt(
+    session: AsyncSession, email_lc: str, source: str
+) -> LoginAttempt | None:
+    return await session.get(LoginAttempt, (email_lc, source))
+
+
+async def clear_attempts(session: AsyncSession, email: str) -> None:
+    """Delete EVERY counter row for ``email``, whatever address it is for.
+
+    The one way attempts are cleared for an account (sign-in, password reset,
+    account deletion). Does NOT commit — the caller owns the transaction.
+    """
+    await session.execute(
+        delete(LoginAttempt).where(LoginAttempt.email_lc == _normalize(email))
+    )
 
 
 def _status(
@@ -117,8 +162,10 @@ def _status(
     }
 
 
-async def check_login(session: AsyncSession, email: str) -> dict:
-    """Decide whether a login attempt for ``email`` may proceed right now.
+async def check_login(
+    session: AsyncSession, email: str, ip_address: str | None = None
+) -> dict:
+    """Decide whether a login for ``email`` from ``ip_address`` may proceed now.
 
     Returns ``{"allowed": bool, "reason": "ok"|"cooldown",
     "retry_after_seconds": int|None}``. Read-only: this never mutates state.
@@ -132,7 +179,7 @@ async def check_login(session: AsyncSession, email: str) -> dict:
     email_lc = _normalize(email)
     now = _now()
 
-    attempt = await _get_attempt(session, email_lc)
+    attempt = await _get_attempt(session, email_lc, normalize_source(ip_address))
     if (
         attempt is not None
         and attempt.cooldown_until is not None
@@ -145,15 +192,18 @@ async def check_login(session: AsyncSession, email: str) -> dict:
 
 
 async def record_attempt(
-    session: AsyncSession, email: str, success: bool
+    session: AsyncSession,
+    email: str,
+    success: bool,
+    ip_address: str | None = None,
 ) -> dict:
     """Record the outcome of a login attempt and return the resulting status.
 
-    On success the rolling counter is cleared. On failure the counter is
-    upserted and may trip the cooldown. It NEVER arms, extends or re-arms a hard
-    lock (``users.locked_at``) — see the module docstring — and it does not look
-    the user up at all, so behaviour and query pattern are identical for every
-    email.
+    On success every counter row for the email is cleared. On failure the counter
+    for this email and source address is upserted and may trip the cooldown. It
+    NEVER arms, extends or re-arms a hard lock (``users.locked_at``) — see the
+    module docstring — and it does not look the user up at all, so behaviour
+    and query pattern are identical for every email.
 
     Returns the same shape as ``check_login``. Commits.
     """
@@ -161,18 +211,19 @@ async def record_attempt(
     now = _now()
 
     if success:
-        attempt = await _get_attempt(session, email_lc)
-        if attempt is not None:
-            await session.delete(attempt)
-            await session.commit()
+        await clear_attempts(session, email)
+        await session.commit()
         return _status("ok", allowed=True, retry_after_seconds=None)
 
     # --- failure path --------------------------------------------------------
-    attempt = await _get_attempt(session, email_lc)
+    source = normalize_source(ip_address)
+    attempt = await _get_attempt(session, email_lc, source)
     window = datetime.timedelta(minutes=ATTEMPT_WINDOW_MINUTES)
 
     if attempt is None:
-        attempt = LoginAttempt(email_lc=email_lc, failed_count=0)
+        attempt = LoginAttempt(
+            email_lc=email_lc, ip_address=source, failed_count=0
+        )
         session.add(attempt)
         attempt.first_failed_at = now
     elif attempt.last_failed_at is not None and (now - attempt.last_failed_at) > window:

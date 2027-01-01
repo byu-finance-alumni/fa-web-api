@@ -1,10 +1,11 @@
 """Login-attempt model (``login_attempts`` table).
 
-Rolling per-email failed-login counter that backs the pre-login throttling /
-lockout flow in ``app/services/login_lockout.py``. Keyed by the lowercased email
-so it is case-insensitive. Intentionally NOT linked by foreign key to ``users``:
-the cooldown applies to arbitrary (possibly non-existent) emails so the throttle
-cannot be used to enumerate which emails are registered.
+Rolling failed-login counter that backs the pre-login throttling flow in
+``app/services/login_lockout.py``. Keyed by the lowercased email (so it is
+case-insensitive) plus the source address the attempt was reported for; the
+address is ``""`` when none usable was forwarded. Intentionally NOT linked by
+foreign key to ``users``: the cooldown applies to arbitrary (possibly
+non-existent) emails so the throttle cannot be used to enumerate which emails are registered.
 """
 
 import datetime
@@ -25,6 +26,9 @@ class LoginAttempt(Base):
     )
 
     email_lc: Mapped[str] = mapped_column(Text, primary_key=True)
+    ip_address: Mapped[str] = mapped_column(
+        Text, primary_key=True, default="", server_default=""
+    )
     failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     first_failed_at: Mapped[datetime.datetime | None] = mapped_column(
         DateTime(timezone=True)

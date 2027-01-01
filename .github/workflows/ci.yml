@@ -191,10 +191,13 @@ jobs:
       # ⚠️ Audit uv.lock — the exact pins Vercel installs. `-r requirements.txt`
       # resolved the NEWEST releases, so a vulnerable version pinned in uv.lock
       # passed this gate (pyjwt 2.13.0 / cryptography 49.0.0, found 2026-10-20).
+      # One accepted advisory: CVE-2026-137940 (pillow <= 13.0.0, ImageMath only).
+      # No fixed release exists as of 2026-12-31 and app/ never uses ImageMath.
+      # REMOVE the --ignore-vuln flag and upgrade once pillow publishes the fix.
       - name: Audit dependencies for known vulnerabilities
         run: |
           uv export --frozen --no-dev --no-emit-project --format requirements-txt -o shipped-requirements.txt
-          pip-audit -r shipped-requirements.txt --require-hashes --disable-pip
+          pip-audit -r shipped-requirements.txt --require-hashes --disable-pip --ignore-vuln CVE-2026-137940
 
   # ---------------------------------------------------------------------------
   # MIGRATION — applies pending database/migrations/*.sql to the Supabase DB that
